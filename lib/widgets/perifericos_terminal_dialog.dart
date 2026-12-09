@@ -36,8 +36,18 @@ class _PerifericosTerminalDialogState extends State<PerifericosTerminalDialog> {
   bool _testandoBalanca = false;
   bool _detectandoVelocidade = false;
   String _protocolo = 'auto';
+  // Ajustes de linha serial e casas decimais (o que vai para a porta).
+  String _paridade = 'None';
+  int _dataBits = 8;
+  int _stopBits = 1;
+  int _casasDecimais = 3;
 
   static const List<int> _baudRates = [2400, 4800, 9600, 19200, 38400, 57600, 115200];
+
+  /// Velocidades mostradas no dropdown. A velocidade gravada entra na lista
+  /// quando não estiver nela: um valor antigo (1200, por exemplo) faria o
+  /// DropdownButtonFormField quebrar por não ter item para o valor inicial.
+  final List<int> _opcoesBaud = List<int>.of(_baudRates);
 
   /// Protocolo de pesagem: define como o app pede e interpreta o peso.
   static const Map<String, String> _protocolos = {
@@ -62,26 +72,16 @@ class _PerifericosTerminalDialogState extends State<PerifericosTerminalDialog> {
   };
 
   /// Nomes antigos salvos ("toledo") continuam válidos.
-  static String _normalizarProtocolo(String valor) {
-    switch (valor.trim().toLowerCase()) {
-      case 'prt2':
-      case 'toledo_prt2':
-        return 'prt2';
-      case 'prt3':
-      case 'toledo':
-      case 'toledo_prt3':
-        return 'prt3';
-      case 'toledo_a':
-      case 'toledoa':
-        return 'toledo_a';
-      case 'filizola':
-        return 'filizola';
-      case 'generico':
-        return 'generico';
-      default:
-        return 'auto';
-    }
-  }
+  static String _normalizarProtocolo(String valor) =>
+      BalancaService.protocoloNormalizado(valor);
+
+  static const Map<String, String> _rotulosParidade = {
+    'None': 'None (sem paridade)',
+    'Even': 'Even (par)',
+    'Odd': 'Odd (ímpar)',
+    'Mark': 'Mark (sempre 1)',
+    'Space': 'Space (sempre 0)',
+  };
 
   @override
   void initState() {
@@ -117,6 +117,17 @@ class _PerifericosTerminalDialogState extends State<PerifericosTerminalDialog> {
         _protocolo = _normalizarProtocolo(
           (config['protocolo'] ?? 'auto').toString(),
         );
+        _paridade = BalancaService.paridadeNormalizada(
+          (config['paridade'] ?? 'None').toString(),
+        );
+        _dataBits = (config['dataBits'] as num?)?.toInt() ?? 8;
+        _stopBits = (config['stopBits'] as num?)?.toInt() ?? 1;
+        _casasDecimais = (config['casasDecimais'] as num?)?.toInt() ?? 3;
+        if (!_opcoesBaud.contains(_baudRate)) {
+          _opcoesBaud
+            ..add(_baudRate)
+            ..sort();
+        }
         _portasCOM = portas;
         if (!_portasCOM.contains(_portaSelecionada)) {
           _portasCOM.insert(0, _portaSelecionada);
@@ -156,7 +167,20 @@ class _PerifericosTerminalDialogState extends State<PerifericosTerminalDialog> {
 
   Future<void> _testarBalanca() async {
     setState(() => _testandoBalanca = true);
-    final res = await BalancaService().lerPeso();
+    // Usa o que está na tela (porta/velocidade/protocolo/simulador) e não a
+    // configuração já gravada, senão o teste respondia pela configuração
+    // antiga até alguém clicar em Salvar.
+    final res = await BalancaService().lerPeso(
+      portaOverride: _portaSelecionada,
+      baudRateOverride: _baudRate,
+      protocoloOverride: _protocolo,
+      paridadeOverride: _paridade,
+      dataBitsOverride: _dataBits,
+      stopBitsOverride: _stopBits,
+      casasDecimaisOverride: _casasDecimais,
+      usarMockOverride: _usarMock,
+      pesoMockOverride: _pesoMock,
+    );
     if (!mounted) return;
     setState(() => _testandoBalanca = false);
     final erro = res['erro'] as String?;
@@ -195,7 +219,15 @@ class _PerifericosTerminalDialogState extends State<PerifericosTerminalDialog> {
 
   Future<void> _detectarVelocidade() async {
     setState(() => _detectandoVelocidade = true);
-    final res = await BalancaService().detectarVelocidade();
+    final res = await BalancaService().detectarVelocidade(
+      portaOverride: _portaSelecionada,
+      protocoloOverride: _protocolo,
+      paridadeOverride: _paridade,
+      dataBitsOverride: _dataBits,
+      stopBitsOverride: _stopBits,
+      casasDecimaisOverride: _casasDecimais,
+      usarMockOverride: _usarMock,
+    );
     if (!mounted) return;
     setState(() => _detectandoVelocidade = false);
     final baud = (res['baudRate'] as num?)?.toInt();
@@ -253,9 +285,18 @@ class _PerifericosTerminalDialogState extends State<PerifericosTerminalDialog> {
     novaConfig['usarMock'] = _usarMock;
     novaConfig['pesoMock'] = _pesoMock;
     novaConfig['protocolo'] = _protocolo;
-    await BalancaService().salvarConfiguracao(novaConfig);
+    novaConfig['paridade'] = _paridade;
+    novaConfig['dataBits'] = _dataBits;
+    novaConfig['stopBits'] = _stopBits;
+    novaConfig['casasDecimais'] = _casasDecimais;
+    final ok = await BalancaService().salvarConfiguracao(novaConfig);
     if (mounted) {
-      _mostrarSnack('✓ Configurações da balança salvas (somente nesta máquina)', Colors.green);
+      _mostrarSnack(
+        ok
+            ? '✓ Configurações da balança salvas (somente nesta máquina)'
+            : '✗ Não consegui gravar a configuração da balança. Tente novamente.',
+        ok ? Colors.green : Colors.redAccent,
+      );
     }
   }
 
@@ -513,6 +554,8 @@ class _PerifericosTerminalDialogState extends State<PerifericosTerminalDialog> {
           _dropdownProtocolo(),
           _ajudaProtocolo(),
           const SizedBox(height: 10),
+          _secaoSerie(),
+          const SizedBox(height: 10),
           Row(
             children: [
               Expanded(
@@ -629,7 +672,156 @@ class _PerifericosTerminalDialogState extends State<PerifericosTerminalDialog> {
           .map((e) => DropdownMenuItem(value: e.key, child: Text(e.value)))
           .toList(),
       onChanged: (v) {
-        if (v != null) setState(() => _protocolo = v);
+        if (v == null) return;
+        // Trocar o protocolo traz o preset de série dele (o operador ainda
+        // pode ajustar cada campo e salvar do jeito que a balança está).
+        setState(() {
+          _protocolo = v;
+          _aplicarPreset(_protocolo);
+        });
+      },
+    );
+  }
+
+  /// Aplica os ajustes de série/casas do protocolo (sem SnackBar).
+  void _aplicarPreset(String protocolo) {
+    final preset = BalancaService.presetSerie(protocolo);
+    _dataBits = preset['dataBits'] as int;
+    _paridade = preset['paridade'] as String;
+    _stopBits = preset['stopBits'] as int;
+    _casasDecimais = preset['casasDecimais'] as int;
+  }
+
+  /// Ajustes de linha serial: sem eles uma balança 7-E-1 devolvia lixo.
+  Widget _secaoSerie() {
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: Colors.white.withOpacity(0.03),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.white12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Expanded(
+                child: Text(
+                  'Avançado (linha serial)',
+                  style: TextStyle(
+                    color: Colors.white70,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: () {
+                  setState(() => _aplicarPreset(_protocolo));
+                  _mostrarSnack(
+                    'Preset de ${_protocolos[_protocolo] ?? _protocolo} aplicado',
+                    Colors.tealAccent,
+                  );
+                },
+                child: const Text(
+                  'Preset do protocolo',
+                  style: TextStyle(fontSize: 11),
+                ),
+              ),
+            ],
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: _dropdownSerie<String>(
+                  label: 'Paridade',
+                  valor: _paridade,
+                  opcoes: const ['None', 'Even', 'Odd', 'Mark', 'Space'],
+                  rotulo: (p) => _rotulosParidade[p] ?? p,
+                  onChanged: (v) => setState(() => _paridade = v),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _dropdownSerie<int>(
+                  label: 'Bits de dados',
+                  valor: _dataBits,
+                  opcoes: const [7, 8],
+                  rotulo: (b) => '$b bits',
+                  onChanged: (v) => setState(() => _dataBits = v),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: _dropdownSerie<int>(
+                  label: 'Stop bits',
+                  valor: _stopBits,
+                  opcoes: const [1, 2],
+                  rotulo: (s) => '$s',
+                  onChanged: (v) => setState(() => _stopBits = v),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _dropdownSerie<int>(
+                  label: 'Casas decimais',
+                  valor: _casasDecimais,
+                  opcoes: const [0, 1, 2, 3],
+                  rotulo: (c) => c == 0 ? '0 (gramas)' : '$c',
+                  onChanged: (v) => setState(() => _casasDecimais = v),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Precisa ser igual ao que está configurado na balança. Casas '
+            'decimais: com 3, o quadro "01540" vira 1,540 kg; com 0, vira 1540 kg.',
+            style: TextStyle(color: Colors.white38, fontSize: 11, height: 1.3),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _dropdownSerie<T>({
+    required String label,
+    required T valor,
+    required List<T> opcoes,
+    required String Function(T) rotulo,
+    required ValueChanged<T> onChanged,
+  }) {
+    return DropdownButtonFormField<T>(
+      // A key amarra o campo ao valor atual: aplicar um preset pelo
+      // protocolo precisa redesenhar a seleção, não só o estado interno.
+      key: ValueKey('serie-$label-$valor'),
+      initialValue: valor,
+      isDense: true,
+      dropdownColor: const Color(0xFF2A2D3E),
+      style: const TextStyle(color: Colors.white, fontSize: 13),
+      decoration: InputDecoration(
+        labelText: label,
+        labelStyle: const TextStyle(color: Colors.white54, fontSize: 12),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: Colors.white12),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(10),
+          borderSide: const BorderSide(color: Colors.white12),
+        ),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      ),
+      items: opcoes
+          .map((o) => DropdownMenuItem(value: o, child: Text(rotulo(o))))
+          .toList(),
+      onChanged: (v) {
+        if (v != null) onChanged(v);
       },
     );
   }
@@ -663,7 +855,7 @@ class _PerifericosTerminalDialogState extends State<PerifericosTerminalDialog> {
         ),
         contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       ),
-      items: _baudRates
+      items: _opcoesBaud
           .map((b) => DropdownMenuItem(value: b, child: Text('$b')))
           .toList(),
       onChanged: (v) {

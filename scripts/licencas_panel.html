@@ -1,0 +1,1353 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Licenças, Mensalidades &amp; Pagamentos - Sistema Êxodo</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #0b1120; color: #e2e8f0; min-height: 100vh; }
+    .header { background: #1e293b; border-bottom: 1px solid #334155; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; position: sticky; top: 0; z-index: 100; }
+    .header-left { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+    .header h1 { font-size: 1.2rem; font-weight: 700; color: #f8fafc; }
+    .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .container { max-width: 1460px; margin: 0 auto; padding: 20px 24px 48px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; overflow: hidden; margin-bottom: 20px; }
+    .card-header { background: #0f172a; border-bottom: 1px solid #334155; padding: 14px 18px; font-weight: 600; font-size: 0.96rem; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .card-body { padding: 18px; }
+    .btn { padding: 9px 14px; border: none; border-radius: 8px; font-size: 0.84rem; font-weight: 600; cursor: pointer; transition: all 0.15s; display: inline-flex; align-items: center; gap: 6px; text-decoration: none; }
+    .btn-primary { background: #3b82f6; color: white; }
+    .btn-primary:hover { background: #2563eb; }
+    .btn-danger { background: #ef4444; color: white; }
+    .btn-danger:hover { background: #dc2626; }
+    .btn-success { background: #22c55e; color: white; }
+    .btn-success:hover { background: #16a34a; }
+    .btn-warning { background: #f59e0b; color: #0f172a; }
+    .btn-warning:hover { background: #d97706; }
+    .btn-secondary { background: #334155; color: #e2e8f0; border: 1px solid #475569; }
+    .btn-secondary:hover { background: #475569; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-sm { padding: 5px 9px; font-size: 0.72rem; border-radius: 6px; }
+    .btn-group { display: flex; gap: 8px; flex-wrap: wrap; }
+    .input { width: 100%; padding: 9px 12px; background: #0f172a; border: 1px solid #334155; border-radius: 8px; color: #e2e8f0; font-size: 0.85rem; }
+    .input:focus { outline: none; border-color: #3b82f6; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.78rem; }
+    .label { display: block; font-size: 0.72rem; color: #94a3b8; margin-bottom: 5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+    .hint { font-size: 0.76rem; color: #94a3b8; margin-top: 8px; line-height: 1.45; }
+    .table-container { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #334155; vertical-align: middle; }
+    th { background: #0f172a; font-weight: 600; color: #94a3b8; font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.05em; position: sticky; top: 0; }
+    tr:hover td { background: rgba(15, 23, 42, 0.55); }
+    .row-highlight td { background: rgba(59, 130, 246, 0.1) !important; }
+    .badge { display: inline-block; padding: 3px 8px; border-radius: 9999px; font-size: 0.66rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; }
+    .badge-success { background: #052e16; color: #4ade80; border: 1px solid #166534; }
+    .badge-warning { background: #422006; color: #fbbf24; border: 1px solid #854d0e; }
+    .badge-danger { background: #450a0a; color: #f87171; border: 1px solid #991b1b; }
+    .badge-info { background: #1e1b4b; color: #a5b4fc; border: 1px solid #3730a3; }
+    .badge-default { background: #334155; color: #cbd5e1; }
+    .status-indicator { display: inline-flex; align-items: center; gap: 6px; font-size: 0.8rem; color: #cbd5e1; }
+    .status-dot { width: 8px; height: 8px; border-radius: 50%; }
+    .status-dot.online { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
+    .status-dot.offline { background: #ef4444; box-shadow: 0 0 8px #ef4444; }
+    .status-dot.checking { background: #f59e0b; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 18px; }
+    .kpi-card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 13px 15px; }
+    .kpi-card .kpi-label { font-size: 0.68rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 5px; }
+    .kpi-card .kpi-value { font-size: 1.3rem; font-weight: 700; color: #f8fafc; }
+    .kpi-card .kpi-sub { font-size: 0.72rem; color: #64748b; margin-top: 3px; }
+    .subtabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; border-bottom: 2px solid #334155; padding-bottom: 10px; }
+    .subtab { padding: 10px 18px; background: #1e293b; border: 1px solid #334155; color: #94a3b8; font-size: 0.88rem; font-weight: 600; cursor: pointer; border-radius: 10px; transition: all 0.15s; display: inline-flex; align-items: center; gap: 8px; }
+    .subtab:hover:not(.active) { color: #f8fafc; border-color: #475569; }
+    .subtab.active { color: #fff; background: linear-gradient(135deg, #2563eb, #1d4ed8); border-color: #3b82f6; box-shadow: 0 4px 12px rgba(37, 99, 235, 0.3); }
+    .subtab-badge { background: #ef4444; color: #fff; font-size: 0.68rem; padding: 2px 7px; border-radius: 999px; font-weight: 700; }
+    .subtab-badge.ok { background: #16a34a; }
+    .subpanel { display: none; }
+    .subpanel.active { display: block; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 18px; }
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 12px; }
+    .mens-banner { padding: 14px 16px; border-radius: 10px; border: 1px solid #334155; margin-bottom: 16px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+    .mens-banner.ok { background: rgba(34, 197, 94, 0.1); border-color: rgba(34, 197, 94, 0.45); }
+    .mens-banner.pendente { background: rgba(239, 68, 68, 0.12); border-color: rgba(239, 68, 68, 0.45); }
+    .checkbox-item { display: flex; align-items: center; gap: 8px; font-size: 0.84rem; cursor: pointer; }
+    .checkbox-item input { width: 16px; height: 16px; accent-color: #3b82f6; }
+    .divider { height: 1px; background: #334155; margin: 16px 0; }
+    pre { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 14px; overflow-x: auto; font-size: 0.8rem; max-height: 260px; overflow-y: auto; margin-top: 10px; }
+    .hidden { display: none !important; }
+    .sub-id { font-size: 0.68rem; color: #64748b; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; margin-top: 2px; }
+    .toast { position: fixed; bottom: 22px; right: 22px; z-index: 9999; max-width: 420px; padding: 12px 16px; border-radius: 10px; font-size: 0.84rem; font-weight: 500; background: #0f172a; border: 1px solid #3b82f6; color: #e2e8f0; box-shadow: 0 12px 30px rgba(0,0,0,0.5); }
+    .toast.success { border-color: #22c55e; color: #86efac; }
+    .toast.error { border-color: #ef4444; color: #fca5a5; }
+    .toast.warning { border-color: #f59e0b; color: #fde047; }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div class="header-left">
+      <h1>💳 Licenças, Mensalidades &amp; Pagamentos</h1>
+      <div class="status-indicator">
+        <span class="status-dot checking" id="statusDot"></span>
+        <span id="statusText">Conectando...</span>
+      </div>
+    </div>
+    <div class="header-right">
+      <button class="btn btn-secondary" onclick="conferirPixAgora()">🔄 Conferir Pix Mercado Pago</button>
+      <button class="btn btn-primary" onclick="carregarTudo()">🔄 Atualizar Tudo</button>
+      <a class="btn btn-secondary" href="/central-servidor/">⬅️ Central da Nuvem</a>
+    </div>
+  </header>
+
+  <div class="container">
+    <!-- KPIs -->
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Empresas</div>
+        <div class="kpi-value" id="kpiEmpTotal">-</div>
+        <div class="kpi-sub">cadastradas</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Mensalidade Em Dia</div>
+        <div class="kpi-value" style="color:#4ade80;" id="kpiEmpEmDia">-</div>
+        <div class="kpi-sub" id="kpiCompAtual">competência atual</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Pendentes / Bloqueadas</div>
+        <div class="kpi-value" style="color:#f87171;" id="kpiEmpPendentes">-</div>
+        <div class="kpi-sub" id="kpiEmpBloqSub">- bloqueadas</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Receita Prevista</div>
+        <div class="kpi-value" style="color:#60a5fa;" id="kpiReceitaPrev">R$ 0,00</div>
+        <div class="kpi-sub">soma mensalidades</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Recebido no Mês</div>
+        <div class="kpi-value" style="color:#34d399;" id="kpiRecebidoMes">R$ 0,00</div>
+        <div class="kpi-sub">confirmado</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Máquinas Ativadas</div>
+        <div class="kpi-value" id="kpiMaquinasTotal">-</div>
+        <div class="kpi-sub" id="kpiMaquinasVencSub">-</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Pedidos Pendentes</div>
+        <div class="kpi-value" style="color:#fbbf24;" id="kpiPedidosPend">0</div>
+        <div class="kpi-sub">solicitações do app</div>
+      </div>
+    </div>
+
+    <!-- Navegação exclusiva desta página -->
+    <div class="subtabs">
+      <button class="subtab active" id="tabBtn-mensalidades" onclick="abrirAba('mensalidades')">
+        💳 Liberação &amp; Mensalidades
+        <span class="subtab-badge" id="badgeMensPend" style="display:none;">0</span>
+      </button>
+      <button class="subtab" id="tabBtn-pagamentos" onclick="abrirAba('pagamentos')">
+        🧾 Pagamentos &amp; Pix
+      </button>
+      <button class="subtab" id="tabBtn-licencas" onclick="abrirAba('licencas')">
+        🔑 Licenças, Máquinas &amp; Gerar Nova
+        <span class="subtab-badge" id="badgePedPend" style="display:none;">0</span>
+      </button>
+    </div>
+
+    <!-- ABA 1: Liberação & Mensalidades -->
+    <div class="subpanel active" id="panel-mensalidades">
+      <div class="card">
+        <div class="card-header">
+          <span>💳 Empresas &amp; Liberação Rápida de Mensalidade (Dar OK)</span>
+          <span class="hint" style="margin:0;">Dar OK libera a empresa imediatamente para o cliente clicar em RENOVAR ONLINE / LIBERAR AGORA</span>
+        </div>
+        <div class="card-body">
+          <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:end; margin-bottom:14px;">
+            <div style="flex:2; min-width:220px;">
+              <div class="label">Buscar empresa (nome, fantasia, CNPJ)</div>
+              <input class="input" id="mensBusca" placeholder="Digite para filtrar..." oninput="renderTabelaMensalidades()">
+            </div>
+            <div style="flex:1; min-width:180px;">
+              <div class="label">Situação</div>
+              <select class="input" id="mensFiltro" onchange="renderTabelaMensalidades()">
+                <option value="todas">Todas</option>
+                <option value="pendentes">Pendentes / Inadimplentes / Bloqueadas</option>
+                <option value="em_dia">Somente Em Dia</option>
+                <option value="bloqueadas">Somente Bloqueadas</option>
+              </select>
+            </div>
+            <div style="flex:0.8; min-width:140px;">
+              <div class="label">Competência do OK</div>
+              <input class="input mono" id="mensCompAlvo" placeholder="2026-12">
+            </div>
+            <div>
+              <button class="btn btn-primary" onclick="carregarMensalidades()">🔄 Atualizar</button>
+            </div>
+          </div>
+          <div class="table-container">
+            <table id="mensEmpresasTable">
+              <thead>
+                <tr>
+                  <th>Empresa</th>
+                  <th>Vencimento</th>
+                  <th>Valor</th>
+                  <th>Últ. Mês Pago</th>
+                  <th>Situação</th>
+                  <th>Máquinas Vinculadas</th>
+                  <th>Ações</th>
+                </tr>
+              </thead>
+              <tbody><tr><td colspan="7">Carregando...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- Painel detalhado da empresa -->
+      <div class="card" id="mensDetalheCard">
+        <div class="card-header">
+          <span>⚙️ Gerenciar Cobrança &amp; Histórico da Empresa</span>
+          <select class="input" id="mensEmpresaSelect" style="width:auto; min-width:280px;" onchange="selecionarEmpresa(this.value)">
+            <option value="">Selecione uma empresa...</option>
+          </select>
+        </div>
+        <div class="card-body">
+          <div id="mensDetalheVazio" class="hint" style="margin:0; padding:12px; background:#0f172a; border:1px solid #334155; border-radius:8px;">
+            Clique em <b>⚙️ Gerenciar</b> em qualquer empresa acima (ou escolha no seletor ao lado) para editar vencimento, valor, link de pagamento, registrar pagamentos avulsos e consultar/estornar o histórico.
+          </div>
+
+          <div id="mensDetalheConteudo" class="hidden">
+            <div id="mensBanner" class="mens-banner ok">
+              <div>
+                <div style="font-weight:700; font-size:0.96rem;" id="mensBannerTitulo">-</div>
+                <div style="font-size:0.78rem; color:#cbd5e1; margin-top:2px;" id="mensBannerSub">-</div>
+              </div>
+              <div class="btn-group">
+                <input class="input mono" id="mensDetalheComp" style="width:120px;" placeholder="2026-12" title="Competência para Dar OK">
+                <button class="btn btn-success" onclick="darOkSelecionada()">✅ DAR OK NO MÊS</button>
+                <button class="btn btn-primary" onclick="renovarLicencasEmpresa(_empAtivaId)">🔄 Renovar PCs (+30d)</button>
+                <button class="btn btn-danger" id="btnToggleBloqDetalhe" onclick="alternarBloqueioDetalhe()">🔒 Bloquear</button>
+              </div>
+            </div>
+
+            <div class="form-grid">
+              <div>
+                <div class="label">Data de Início</div>
+                <input class="input mono" id="cfgInicio" type="date">
+              </div>
+              <div>
+                <div class="label">Data de Cobrança / Vencimento</div>
+                <input class="input mono" id="cfgCobranca" type="date">
+              </div>
+              <div>
+                <div class="label">Valor Mensal (R$)</div>
+                <input class="input mono" id="cfgValor" placeholder="120.00">
+              </div>
+              <div>
+                <div class="label">Último Mês Pago (AAAA-MM)</div>
+                <input class="input mono" id="cfgUltimoMes" placeholder="2026-12">
+              </div>
+              <div>
+                <div class="label">Status do Pagamento</div>
+                <select class="input" id="cfgStatus">
+                  <option value="pago">Pago / Licenciado</option>
+                  <option value="pendente">Pendente de Pagamento</option>
+                  <option value="inadimplente">Bloqueado por Inadimplência</option>
+                </select>
+              </div>
+              <div>
+                <div class="label">Limite Dias Offline (padrão 7)</div>
+                <input class="input mono" id="cfgLimiteOff" type="number" min="1" max="365" placeholder="7">
+              </div>
+            </div>
+
+            <div class="form-grid" style="grid-template-columns: 2fr 1fr; align-items:center;">
+              <div>
+                <div class="label">Link de Faturamento / Pagamento</div>
+                <input class="input" id="cfgLink" placeholder="https://link.mercadopago.com.br/...">
+              </div>
+              <div style="padding-top:16px;">
+                <label class="checkbox-item">
+                  <input type="checkbox" id="cfgBloqueado">
+                  <span><b>Bloqueado Manualmente</b> (suspende acesso imediato)</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="btn-group">
+              <button class="btn btn-warning" onclick="salvarConfigMensalidade()">💾 Salvar Configurações</button>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="label" style="color:#e2e8f0; font-size:0.8rem;">➕ Registrar Pagamento Manual / Avulso</div>
+            <div class="form-grid">
+              <div>
+                <div class="label">Competência (AAAA-MM)</div>
+                <input class="input mono" id="regPgComp" placeholder="2026-12">
+              </div>
+              <div>
+                <div class="label">Valor Pago (R$)</div>
+                <input class="input mono" id="regPgValor" placeholder="120.00">
+              </div>
+              <div>
+                <div class="label">Forma / Origem</div>
+                <select class="input" id="regPgOrigem">
+                  <option value="manual">Manual (OK no Portal)</option>
+                  <option value="pix_direto">Pix Direto</option>
+                  <option value="mercado_pago">Mercado Pago</option>
+                  <option value="transferencia">Transferência / Boleto</option>
+                  <option value="dinheiro">Dinheiro</option>
+                </select>
+              </div>
+              <div>
+                <div class="label">ID / Comprovante (opcional)</div>
+                <input class="input mono" id="regPgId" placeholder="Ex: MP-123456">
+              </div>
+            </div>
+            <div class="btn-group" style="margin-bottom:14px;">
+              <button class="btn btn-success" onclick="registrarPagamentoAvulso()">💰 Registrar Pagamento &amp; Liberar</button>
+            </div>
+
+            <div class="label">Histórico de Pagamentos desta Empresa</div>
+            <div class="table-container">
+              <table id="mensHistoricoTable">
+                <thead>
+                  <tr><th>Competência</th><th>Valor</th><th>Pago em</th><th>Origem</th><th>ID / Ref.</th><th>Ações</th></tr>
+                </thead>
+                <tbody><tr><td colspan="6">Nenhum pagamento registrado.</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ABA 2: Pagamentos & Pix -->
+    <div class="subpanel" id="panel-pagamentos">
+      <div class="card">
+        <div class="card-header">
+          <span>💠 Conciliação Automática Pix (Mercado Pago)</span>
+          <button class="btn btn-success btn-sm" onclick="conferirPixAgora()">🔄 Conferir Pix Agora</button>
+        </div>
+        <div class="card-body">
+          <div id="pixStatusBox" class="hint" style="margin:0;">Consultando status da conciliação Pix...</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <span>🧾 Todos os Pagamentos Confirmados</span>
+          <span id="pgGeralResumo" style="color:#34d399; font-size:0.86rem; font-weight:700;"></span>
+        </div>
+        <div class="card-body">
+          <div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:12px;">
+            <div style="flex:1; min-width:160px;">
+              <div class="label">Filtrar Competência (ex: 2026-12)</div>
+              <input class="input mono" id="pgGeralComp" placeholder="Todas" oninput="renderPagamentosGeral()">
+            </div>
+            <div style="flex:2; min-width:240px;">
+              <div class="label">Buscar empresa, origem ou comprovante</div>
+              <input class="input" id="pgGeralBusca" placeholder="Nome da empresa, manual, mercado_pago..." oninput="renderPagamentosGeral()">
+            </div>
+          </div>
+          <div class="table-container" style="max-height:480px; overflow-y:auto;">
+            <table id="pgGeralTable">
+              <thead>
+                <tr><th>Empresa</th><th>Competência</th><th>Valor</th><th>Pago em</th><th>Origem</th><th>ID / Ref.</th><th>Ação</th></tr>
+              </thead>
+              <tbody><tr><td colspan="7">Carregando...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ABA 3: Licenças, Máquinas & Gerar Nova -->
+    <div class="subpanel" id="panel-licencas">
+      <!-- 1. Máquinas Ativadas -->
+      <div class="card">
+        <div class="card-header">
+          <span>🖥️ Máquinas Ativadas (Computador × Empresa)</span>
+          <button class="btn btn-primary btn-sm" onclick="carregarMaquinasLicenca()">🔄 Atualizar Máquinas</button>
+        </div>
+        <div class="card-body">
+          <div class="table-container">
+            <table id="maquinasLicencaTable">
+              <thead>
+                <tr><th>Computador</th><th>Empresa Vinculada</th><th>Vence em</th><th>Renovações</th><th>Situação</th><th>Ações</th></tr>
+              </thead>
+              <tbody><tr><td colspan="6">Carregando...</td></tr></tbody>
+            </table>
+          </div>
+          <div class="hint">Clique em <b>⚡ Gerar p/ PC</b> para preencher automaticamente a máquina e a empresa nos geradores abaixo, ou em <b>🔄 +30d</b> para renovar a licença online daquela máquina.</div>
+        </div>
+      </div>
+
+      <!-- 2. Pedidos de Renovação -->
+      <div class="card">
+        <div class="card-header">
+          <span>📩 Pedidos de Renovação Solicitados pelo App</span>
+          <div class="btn-group">
+            <input class="input mono" id="pedDias" type="number" min="1" max="30" value="30" style="width:80px;" title="Dias de validade">
+            <input class="input mono" id="pedAte" type="date" style="width:155px;" title="Ou válido até (--ate)">
+            <button class="btn btn-primary btn-sm" onclick="carregarRenovacoesPedidos()">🔄 Atualizar</button>
+            <button class="btn btn-success btn-sm" onclick="liberarTodosPedidos()">✅ Liberar Todos Pendentes</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="table-container">
+            <table id="pedidosTable">
+              <thead>
+                <tr><th>Computador</th><th>Empresa</th><th>Licença até</th><th>Pedidos</th><th>Situação</th><th>Código Liberado</th><th>Ações</th></tr>
+              </thead>
+              <tbody><tr><td colspan="7">Carregando...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <!-- 3. Gerar Nova Licença / Código (2 cards lado a lado) -->
+      <div class="card">
+        <div class="card-header">
+          <span>✨ Gerar Nova Licença / Código</span>
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+            <span class="label" style="margin:0;">Preencher de uma máquina cadastrada:</span>
+            <select class="input" id="seletorRapidoMaquina" style="width:auto; min-width:280px;" onchange="selecionarMaquinaRapida(this.value)">
+              <option value="">Escolha um computador conhecido...</option>
+            </select>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="grid-2">
+            <!-- Código de Ativação (Venda) -->
+            <div style="background:#0f172a; border:1px solid #334155; border-radius:10px; padding:16px;">
+              <h3 style="font-size:0.95rem; margin-bottom:10px;">🔑 Gerar Código de Ativação (EXO-XXXX-XXXX-XXXX)</h3>
+              <div class="form-grid" style="grid-template-columns: 1fr 2fr;">
+                <div>
+                  <div class="label">Quantidade</div>
+                  <input class="input mono" id="codQuantidade" type="number" min="1" max="200" value="1">
+                </div>
+                <div>
+                  <div class="label">Empresa (vincula à mensalidade)</div>
+                  <select class="input" id="codEmpresa"><option value="">Sem empresa (vincula no 1º login)</option></select>
+                </div>
+              </div>
+              <div class="form-grid" style="grid-template-columns: 2fr 1fr;">
+                <div>
+                  <div class="label">ID do Computador (64 caracteres)</div>
+                  <input class="input mono" id="codMaquina" placeholder="Cole o ID DESTE COMPUTADOR">
+                </div>
+                <div>
+                  <div class="label">Prazo p/ usar (dias)</div>
+                  <input class="input mono" id="codDias" type="number" min="0" value="0" placeholder="0 = sem prazo">
+                </div>
+              </div>
+              <div class="btn-group">
+                <button class="btn btn-success" onclick="gerarCodigosAtivacao()">🔑 Gerar Código(s)</button>
+                <button class="btn btn-secondary" onclick="copiarCodigosNovos()">📋 Copiar</button>
+                <button class="btn btn-secondary" onclick="document.getElementById('codMaquina').value=''">Limpar</button>
+              </div>
+              <pre id="codigosNovos" style="display:none; color:#4ade80;"></pre>
+              <div class="hint">Uso único, preso ao computador informado. Libera 30 dias iniciais (ou conforme mensalidade).</div>
+            </div>
+
+            <!-- Código Offline (EXO-OFF) -->
+            <div style="background:#0f172a; border:1px solid #334155; border-radius:10px; padding:16px;">
+              <h3 style="font-size:0.95rem; margin-bottom:10px;">⚡ Gerar Código Offline (EXO-OFF-XXXXXX-XXXXXX)</h3>
+              <div class="form-grid" style="grid-template-columns: 1fr 1fr;">
+                <div>
+                  <div class="label">Empresa (puxa próximo vencimento)</div>
+                  <select class="input" id="offEmpresa" onchange="preencherVencimentoOffline(this.value)">
+                    <option value="">Manual (usar data/dias)</option>
+                  </select>
+                </div>
+                <div>
+                  <div class="label">ID do Computador (64 caracteres)</div>
+                  <input class="input mono" id="offMaquina" placeholder="Cole o ID DESTE COMPUTADOR">
+                </div>
+              </div>
+              <div class="form-grid" style="grid-template-columns: 1fr 1fr;">
+                <div>
+                  <div class="label">Válido até (--ate, até 30d)</div>
+                  <input class="input mono" id="offAte" type="date">
+                </div>
+                <div>
+                  <div class="label">Ou dias (1..30)</div>
+                  <input class="input mono" id="offDias" type="number" min="1" max="30" value="30">
+                </div>
+              </div>
+              <div class="btn-group">
+                <button class="btn btn-warning" onclick="gerarCodigoOffline()">⚡ Gerar Código Offline</button>
+                <button class="btn btn-secondary" onclick="copiarCodigoOffline()">📋 Copiar</button>
+                <button class="btn btn-secondary" onclick="document.getElementById('offAte').value=''">Usar Dias</button>
+              </div>
+              <pre id="offResultado" style="display:none; color:#fde047;"></pre>
+              <div class="hint">Funciona sem internet na tela de licença vencida. Vale só naquele computador até a data definida.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 4. Histórico de Códigos Gerados (Com Nome da Empresa + Nome da Máquina!) -->
+      <div class="card">
+        <div class="card-header">
+          <span>📜 Códigos de Ativação Emitidos</span>
+          <button class="btn btn-primary btn-sm" onclick="carregarCodigosAtivacao()">🔄 Atualizar Lista</button>
+        </div>
+        <div class="card-body">
+          <div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:12px;">
+            <div style="flex:2; min-width:220px;">
+              <div class="label">Buscar (código, empresa, nome do computador ou ID)</div>
+              <input class="input" id="codBusca" placeholder="Ex: BMJ, DESKTOP, EXO-..." oninput="renderTabelaCodigos()">
+            </div>
+            <div style="flex:1; min-width:170px;">
+              <div class="label">Filtrar situação</div>
+              <select class="input" id="codFiltro" onchange="renderTabelaCodigos()">
+                <option value="todos">Todos</option>
+                <option value="livre">Somente Livres</option>
+                <option value="usado">Somente Usados</option>
+                <option value="revogado">Somente Revogados</option>
+              </select>
+            </div>
+          </div>
+          <div class="table-container">
+            <table id="codigosTable">
+              <thead>
+                <tr>
+                  <th>Código</th>
+                  <th>Empresa</th>
+                  <th>Máquina / Computador</th>
+                  <th>Situação</th>
+                  <th>Criado em</th>
+                  <th>Ativado em</th>
+                  <th>Ações</th>
+                </tr>
+              </thead>
+              <tbody><tr><td colspan="7">Carregando...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+let _mensDados = { competencia_atual: '', empresas: [], resumo: {} };
+let _maquinasLista = [];
+let _pedidosLista = [];
+let _codigosLista = [];
+let _empAtivaId = '';
+let _codigosGerados = [];
+let _ultimoOffline = '';
+
+function escHtml(v) {
+  return String(v === null || v === undefined ? '' : v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function showToast(msg, type = 'info') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + type;
+  el.textContent = msg;
+  document.body.appendChild(el);
+  setTimeout(() => { el.remove(); }, 4000);
+}
+
+async function jsonSeguro(res) {
+  const texto = await res.text();
+  if (!texto) throw new Error('Resposta vazia do portal (HTTP ' + res.status + ').');
+  try { return JSON.parse(texto); }
+  catch (e) { throw new Error('Resposta inválida (HTTP ' + res.status + '): ' + texto.slice(0, 180)); }
+}
+
+async function copiarTexto(texto) {
+  try { await navigator.clipboard.writeText(texto); }
+  catch (e) {
+    const a = document.createElement('textarea');
+    a.value = texto; document.body.appendChild(a); a.select();
+    document.execCommand('copy'); a.remove();
+  }
+  showToast('Copiado!', 'success');
+}
+
+function formatarMoeda(val) {
+  const n = Number(val);
+  return isFinite(n) ? ('R$ ' + n.toFixed(2).replace('.', ',')) : '-';
+}
+
+function formatarComp(comp) {
+  const m = /^(\d{4})-(\d{2})$/.exec(String(comp || '').trim());
+  return m ? (m[2] + '/' + m[1]) : String(comp || '-');
+}
+
+function formatarCnpj(v) {
+  const d = String(v || '').replace(/\D/g, '');
+  return d.length === 14 ? d.replace(/^(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})$/, '$1.$2.$3/$4-$5') : String(v || '');
+}
+
+function codigoVisivel(bruto) {
+  const t = String(bruto || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (t.length !== 12) return t;
+  return 'EXO-' + t.slice(0, 4) + '-' + t.slice(4, 8) + '-' + t.slice(8, 12);
+}
+
+function rotuloOrigem(origem) {
+  const o = String(origem || 'manual').toLowerCase();
+  if (o === 'mercado_pago') return '<span class="badge badge-info">Mercado Pago</span>';
+  if (o === 'pix_direto') return '<span class="badge badge-success">Pix Direto</span>';
+  if (o === 'transferencia') return '<span class="badge badge-default">Transf./Boleto</span>';
+  if (o === 'dinheiro') return '<span class="badge badge-warning">Dinheiro</span>';
+  return '<span class="badge badge-default">Manual</span>';
+}
+
+function badgeSituacaoEmp(e) {
+  if (e.situacao === 'em_dia') return '<span class="badge badge-success">EM DIA</span>';
+  if (e.situacao === 'bloqueada') return '<span class="badge badge-danger">BLOQUEADA</span>';
+  if (e.situacao === 'inadimplente') return '<span class="badge badge-danger">INADIMPLENTE</span>';
+  if (e.situacao === 'pendente') return '<span class="badge badge-warning">PENDENTE</span>';
+  return '<span class="badge badge-default">SEM VENC.</span>';
+}
+
+function abrirAba(nome) {
+  const alvo = ['mensalidades', 'pagamentos', 'licencas'].includes(nome) ? nome : 'mensalidades';
+  document.querySelectorAll('.subtab').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.subpanel').forEach(p => p.classList.remove('active'));
+  document.getElementById('tabBtn-' + alvo)?.classList.add('active');
+  document.getElementById('panel-' + alvo)?.classList.add('active');
+  try { history.replaceState(null, '', '#' + alvo); } catch (e) {}
+}
+
+async function verificarConexao() {
+  try {
+    const r = await fetch('/rest/v1/empresas?select=id&limit=1', { method: 'HEAD' });
+    document.getElementById('statusDot').className = r.ok ? 'status-dot online' : 'status-dot offline';
+    document.getElementById('statusText').textContent = r.ok ? 'Conectado à nuvem' : ('HTTP ' + r.status);
+  } catch (e) {
+    document.getElementById('statusDot').className = 'status-dot offline';
+    document.getElementById('statusText').textContent = 'Sem conexão';
+  }
+}
+
+function atualizarSeletoresEmpresas() {
+  const emps = _mensDados.empresas || [];
+  const preencher = (id, primeiraOpcao, comDia) => {
+    const sel = document.getElementById(id);
+    if (!sel) return;
+    const val = sel.value;
+    sel.innerHTML = '<option value="">' + primeiraOpcao + '</option>' +
+      emps.map(e => {
+        const nome = e.nome_fantasia ? (e.nome_fantasia + ' (' + e.razao_social + ')') : (e.razao_social || e.id);
+        const extra = comDia && e.dia_vencimento ? (' [dia ' + e.dia_vencimento + ']') : '';
+        return '<option value="' + escHtml(e.id) + '">' + (e.em_dia ? '✅ ' : '⚠️ ') + escHtml(nome + extra) + '</option>';
+      }).join('');
+    if (val) sel.value = val;
+  };
+  preencher('mensEmpresaSelect', 'Selecione uma empresa...', false);
+  preencher('codEmpresa', 'Sem empresa (vincula no 1º login)', false);
+  preencher('offEmpresa', 'Manual (usar data/dias)', true);
+}
+
+function atualizarSeletorRapidoMaquinas() {
+  const sel = document.getElementById('seletorRapidoMaquina');
+  if (!sel) return;
+  const val = sel.value;
+  sel.innerHTML = '<option value="">Escolha um computador conhecido...</option>' +
+    _maquinasLista.map(m => {
+      const mid = String(m.machine_id || '');
+      const emp = m.empresa_nome || 'sem empresa';
+      const nome = m.machine_name || 'Sem nome';
+      return '<option value="' + escHtml(mid) + '" data-emp="' + escHtml(m.empresa_id || '') + '">' +
+        escHtml(nome) + ' — ' + escHtml(emp) + ' (' + escHtml(mid.slice(0, 10)) + '…)</option>';
+    }).join('');
+  if (val) sel.value = val;
+}
+
+function selecionarMaquinaRapida(machineId) {
+  if (!machineId) return;
+  const m = _maquinasLista.find(x => String(x.machine_id || '').toLowerCase() === machineId.toLowerCase());
+  usarMaquinaNosGeradores(machineId, m ? (m.empresa_id || '') : '');
+}
+
+function usarMaquinaNosGeradores(machineId, empresaId) {
+  document.getElementById('codMaquina').value = machineId || '';
+  document.getElementById('offMaquina').value = machineId || '';
+  if (empresaId) {
+    document.getElementById('codEmpresa').value = empresaId;
+    document.getElementById('offEmpresa').value = empresaId;
+    preencherVencimentoOffline(empresaId);
+  }
+  const sel = document.getElementById('seletorRapidoMaquina');
+  if (sel && machineId) sel.value = machineId;
+  showToast('Computador e empresa preenchidos nos geradores!', 'info');
+  document.getElementById('codMaquina')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+// --- MENSALIDADES ---
+async function carregarMensalidades() {
+  try {
+    const r = await jsonSeguro(await fetch('/admin/mensalidades'));
+    if (!r.sucesso) throw new Error(r.erro || 'falha ao carregar');
+    _mensDados = r;
+    const comp = r.competencia_atual || '';
+    ['mensCompAlvo', 'mensDetalheComp', 'regPgComp'].forEach(id => {
+      const el = document.getElementById(id);
+      if (el && !el.value.trim()) el.value = comp;
+    });
+    const res = r.resumo || {};
+    document.getElementById('kpiEmpTotal').textContent = res.total ?? 0;
+    document.getElementById('kpiEmpEmDia').textContent = res.em_dia ?? 0;
+    document.getElementById('kpiCompAtual').textContent = 'competência ' + formatarComp(comp);
+    document.getElementById('kpiEmpPendentes').textContent = res.pendentes ?? 0;
+    document.getElementById('kpiEmpBloqSub').textContent = (res.bloqueadas ?? 0) + ' bloqueada(s)';
+    document.getElementById('kpiReceitaPrev').textContent = formatarMoeda(res.receita_prevista || 0);
+    document.getElementById('kpiRecebidoMes').textContent = formatarMoeda(res.recebido_mes || 0);
+
+    const bMens = document.getElementById('badgeMensPend');
+    if (bMens) {
+      const pend = Number(res.pendentes || 0);
+      bMens.style.display = 'inline-block';
+      bMens.textContent = pend > 0 ? (pend + ' pend.') : 'OK';
+      bMens.className = 'subtab-badge' + (pend > 0 ? '' : ' ok');
+    }
+
+    atualizarSeletoresEmpresas();
+    renderTabelaMensalidades();
+    renderPagamentosGeral();
+    if (_empAtivaId) selecionarEmpresa(_empAtivaId, true);
+  } catch (e) {
+    document.querySelector('#mensEmpresasTable tbody').innerHTML =
+      '<tr><td colspan="7" style="color:#fca5a5;">' + escHtml(e.message) + '</td></tr>';
+  }
+}
+
+function renderTabelaMensalidades() {
+  const tbody = document.querySelector('#mensEmpresasTable tbody');
+  const busca = (document.getElementById('mensBusca')?.value || '').trim().toLowerCase();
+  const filtro = document.getElementById('mensFiltro')?.value || 'todas';
+  const compAlvo = (document.getElementById('mensCompAlvo')?.value || _mensDados.competencia_atual || '').trim();
+
+  const lista = (_mensDados.empresas || []).filter(e => {
+    if (filtro === 'pendentes' && e.em_dia) return false;
+    if (filtro === 'em_dia' && !e.em_dia) return false;
+    if (filtro === 'bloqueadas' && !e.bloqueado && e.situacao !== 'bloqueada' && e.situacao !== 'inadimplente') return false;
+    if (busca) {
+      const txt = [e.razao_social, e.nome_fantasia, e.cnpj, e.id].join(' ').toLowerCase();
+      if (!txt.includes(busca)) return false;
+    }
+    return true;
+  });
+
+  tbody.innerHTML = lista.map(e => {
+    const maqs = e.maquinas || [];
+    const maqsHtml = maqs.length
+      ? maqs.map(m => {
+          const d = m.dias_restantes;
+          const cls = m.bloqueada || (d != null && d <= 0) ? '#f87171' : '#4ade80';
+          return '<div style="font-size:0.76rem;color:' + cls + ';">💻 <b>' +
+            escHtml(m.machine_name || 'Sem nome') + '</b>' +
+            (d != null ? ' (' + d + 'd)' : '') + '</div>';
+        }).join('')
+      : '<span style="color:#64748b;font-size:0.75rem;">nenhuma</span>';
+
+    const jaPaga = e.ultimo_mes_pago && compAlvo && e.ultimo_mes_pago >= compAlvo && !e.bloqueado;
+    const btnOk = jaPaga
+      ? '<button class="btn btn-secondary btn-sm" onclick="darOkMensalidade(\'' + escHtml(e.id) + '\')">🔄 Reconfirmar ' + formatarComp(compAlvo) + '</button>'
+      : '<button class="btn btn-success btn-sm" onclick="darOkMensalidade(\'' + escHtml(e.id) + '\')">✅ Dar OK (' + formatarComp(compAlvo) + ')</button>';
+
+    return '<tr class="' + (e.id === _empAtivaId ? 'row-highlight' : '') + '">' +
+      '<td><b>' + escHtml(e.razao_social || e.id) + '</b>' +
+        (e.nome_fantasia ? '<div style="font-size:0.75rem;color:#94a3b8;">' + escHtml(e.nome_fantasia) + '</div>' : '') +
+        (e.cnpj ? '<div class="sub-id">' + escHtml(formatarCnpj(e.cnpj)) + '</div>' : '') +
+      '</td>' +
+      '<td class="mono">' + (e.data_cobranca ? escHtml(e.data_cobranca) + (e.dia_vencimento ? '<div class="sub-id">todo dia ' + e.dia_vencimento + '</div>' : '') : '<span style="color:#64748b;">não config.</span>') + '</td>' +
+      '<td class="mono">' + (e.valor_mensalidade ? formatarMoeda(e.valor_mensalidade) : '-') + '</td>' +
+      '<td class="mono">' + (e.ultimo_mes_pago ? formatarComp(e.ultimo_mes_pago) : '-') + '</td>' +
+      '<td>' + badgeSituacaoEmp(e) + '<div style="font-size:0.72rem;color:#94a3b8;margin-top:3px;">' + escHtml(e.motivo || '') + '</div></td>' +
+      '<td>' + maqsHtml + '</td>' +
+      '<td style="white-space:nowrap;">' +
+        '<div class="btn-group">' +
+          btnOk +
+          '<button class="btn btn-primary btn-sm" onclick="selecionarEmpresa(\'' + escHtml(e.id) + '\', false, true)">⚙️ Gerenciar</button>' +
+          (maqs.length ? '<button class="btn btn-secondary btn-sm" onclick="renovarLicencasEmpresa(\'' + escHtml(e.id) + '\')" title="Renovar +30 dias nas máquinas desta empresa">🔄 +30d</button>' : '') +
+          '<button class="btn ' + (e.bloqueado ? 'btn-warning' : 'btn-danger') + ' btn-sm" onclick="alternarBloqueio(\'' + escHtml(e.id) + '\',' + (!e.bloqueado) + ')">' + (e.bloqueado ? '🔓' : '🔒') + '</button>' +
+        '</div>' +
+      '</td>' +
+    '</tr>';
+  }).join('') || '<tr><td colspan="7" style="text-align:center;color:#64748b;">Nenhuma empresa encontrada.</td></tr>';
+}
+
+function selecionarEmpresa(empresaId, silencioso = false, rolar = false) {
+  _empAtivaId = empresaId || '';
+  const sel = document.getElementById('mensEmpresaSelect');
+  if (sel && sel.value !== _empAtivaId) sel.value = _empAtivaId;
+  const vazio = document.getElementById('mensDetalheVazio');
+  const cont = document.getElementById('mensDetalheConteudo');
+  const emp = (_mensDados.empresas || []).find(e => e.id === _empAtivaId);
+
+  if (!emp) {
+    vazio?.classList.remove('hidden');
+    cont?.classList.add('hidden');
+    return;
+  }
+  vazio?.classList.add('hidden');
+  cont?.classList.remove('hidden');
+
+  const banner = document.getElementById('mensBanner');
+  banner.className = 'mens-banner ' + (emp.em_dia ? 'ok' : 'pendente');
+  document.getElementById('mensBannerTitulo').textContent =
+    (emp.em_dia ? '✅ ' : '⚠️ ') + (emp.razao_social || emp.id) + ' — ' + (emp.em_dia ? 'MENSALIDADE EM DIA' : 'PENDENTE / BLOQUEADA');
+  document.getElementById('mensBannerSub').textContent =
+    (emp.motivo || '') + (emp.ultimo_mes_pago ? ' | Último mês pago: ' + formatarComp(emp.ultimo_mes_pago) : '');
+
+  const btnB = document.getElementById('btnToggleBloqDetalhe');
+  btnB.textContent = emp.bloqueado ? '🔓 Desbloquear' : '🔒 Bloquear';
+  btnB.className = 'btn ' + (emp.bloqueado ? 'btn-warning' : 'btn-danger');
+
+  document.getElementById('cfgInicio').value = (emp.data_inicio || '').slice(0, 10);
+  document.getElementById('cfgCobranca').value = (emp.data_cobranca || '').slice(0, 10);
+  document.getElementById('cfgValor').value = emp.valor_mensalidade != null ? String(emp.valor_mensalidade) : '';
+  document.getElementById('cfgUltimoMes').value = emp.ultimo_mes_pago || '';
+  document.getElementById('cfgStatus').value = emp.status_pagamento || 'pago';
+  document.getElementById('cfgLimiteOff').value = emp.limite_dias_offline != null ? String(emp.limite_dias_offline) : '';
+  document.getElementById('cfgLink').value = emp.link_pagamento || '';
+  document.getElementById('cfgBloqueado').checked = Boolean(emp.bloqueado);
+  document.getElementById('regPgValor').value = emp.valor_mensalidade != null ? String(emp.valor_mensalidade) : '';
+
+  const hist = (emp.historico || []).slice().sort((a, b) => {
+    const d = String(b.pago_em || '').localeCompare(String(a.pago_em || ''));
+    return d !== 0 ? d : String(b.competencia || '').localeCompare(String(a.competencia || ''));
+  });
+  document.querySelector('#mensHistoricoTable tbody').innerHTML = hist.map(h => {
+    const dt = h.pago_em ? new Date(h.pago_em).toLocaleString('pt-BR') : '-';
+    const pid = String(h.pagamento_id || '');
+    return '<tr>' +
+      '<td class="mono"><b>' + escHtml(formatarComp(h.competencia)) + '</b></td>' +
+      '<td class="mono">' + (h.valor != null ? formatarMoeda(h.valor) : '-') + '</td>' +
+      '<td class="mono">' + escHtml(dt) + '</td>' +
+      '<td>' + rotuloOrigem(h.origem) + '</td>' +
+      '<td class="mono">' + escHtml(pid || '-') + '</td>' +
+      '<td><button class="btn btn-danger btn-sm" onclick="estornarPagamento(\'' + escHtml(h.competencia) + '\',\'' + escHtml(pid) + '\')">🗑️ Estornar</button></td>' +
+    '</tr>';
+  }).join('') || '<tr><td colspan="6" style="text-align:center;color:#64748b;">Nenhum pagamento registrado.</td></tr>';
+
+  if (!silencioso) renderTabelaMensalidades();
+  if (rolar) {
+    abrirAba('mensalidades');
+    document.getElementById('mensDetalheCard')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+}
+
+async function darOkMensalidade(empresaId, compOverride = null, extra = {}) {
+  const emp = (_mensDados.empresas || []).find(e => e.id === empresaId);
+  const comp = (compOverride || document.getElementById('mensCompAlvo')?.value || _mensDados.competencia_atual || '').trim();
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(comp)) {
+    return showToast('Informe uma competência válida (AAAA-MM)', 'error');
+  }
+  const nome = emp ? (emp.razao_social || empresaId) : empresaId;
+  if (!confirm('Confirmar pagamento (Dar OK) de ' + formatarComp(comp) + ' para:\n' + nome + '?')) return;
+  try {
+    const r = await jsonSeguro(await fetch('/admin/mensalidades/dar-ok', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ empresa_id: empresaId, competencia: comp, ...extra }),
+    }));
+    if (!r.sucesso) throw new Error(r.erro || 'falha ao liberar');
+    showToast('✅ Mensalidade ' + formatarComp(comp) + ' liberada para ' + (r.razao_social || nome), 'success');
+    _empAtivaId = empresaId;
+    await carregarMensalidades();
+    await carregarMaquinasLicenca();
+  } catch (e) { showToast('Erro: ' + e.message, 'error'); }
+}
+
+async function darOkSelecionada() {
+  if (!_empAtivaId) return showToast('Selecione uma empresa primeiro', 'warning');
+  await darOkMensalidade(_empAtivaId, document.getElementById('mensDetalheComp').value.trim());
+}
+
+async function alternarBloqueio(empresaId, bloquear) {
+  const emp = (_mensDados.empresas || []).find(e => e.id === empresaId);
+  const nome = emp ? (emp.razao_social || empresaId) : empresaId;
+  if (!confirm((bloquear ? 'BLOQUEAR' : 'DESBLOQUEAR') + ' a empresa "' + nome + '"?')) return;
+  try {
+    const payload = { empresa_id: empresaId, bloqueado: bloquear };
+    if (!bloquear && emp && emp.status_pagamento === 'inadimplente') payload.status_pagamento = 'pago';
+    const r = await jsonSeguro(await fetch('/admin/mensalidades/salvar', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    }));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    showToast((bloquear ? '🔒 Bloqueada: ' : '🔓 Desbloqueada: ') + nome, 'success');
+    await carregarMensalidades();
+  } catch (e) { showToast('Erro: ' + e.message, 'error'); }
+}
+
+async function alternarBloqueioDetalhe() {
+  if (!_empAtivaId) return;
+  const emp = (_mensDados.empresas || []).find(e => e.id === _empAtivaId);
+  if (emp) await alternarBloqueio(_empAtivaId, !emp.bloqueado);
+}
+
+async function salvarConfigMensalidade() {
+  if (!_empAtivaId) return;
+  try {
+    const r = await jsonSeguro(await fetch('/admin/mensalidades/salvar', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        empresa_id: _empAtivaId,
+        data_inicio: document.getElementById('cfgInicio').value.trim(),
+        data_cobranca: document.getElementById('cfgCobranca').value.trim(),
+        valor_mensalidade: document.getElementById('cfgValor').value.trim(),
+        ultimo_mes_pago: document.getElementById('cfgUltimoMes').value.trim(),
+        status_pagamento: document.getElementById('cfgStatus').value,
+        limite_dias_offline: document.getElementById('cfgLimiteOff').value.trim(),
+        link_pagamento: document.getElementById('cfgLink').value.trim(),
+        bloqueado: document.getElementById('cfgBloqueado').checked,
+      }),
+    }));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    showToast('💾 Configurações salvas!', 'success');
+    await carregarMensalidades();
+  } catch (e) { showToast('Erro: ' + e.message, 'error'); }
+}
+
+async function registrarPagamentoAvulso() {
+  if (!_empAtivaId) return;
+  await darOkMensalidade(_empAtivaId, document.getElementById('regPgComp').value.trim(), {
+    valor: document.getElementById('regPgValor').value.trim() || null,
+    origem: document.getElementById('regPgOrigem').value,
+    pagamento_id: document.getElementById('regPgId').value.trim() || null,
+    atualizar_valor: true,
+  });
+  document.getElementById('regPgId').value = '';
+}
+
+async function estornarPagamento(competencia, pagamentoId) {
+  if (!_empAtivaId) return;
+  if (!confirm('Estornar pagamento de ' + formatarComp(competencia) + '?')) return;
+  try {
+    const r = await jsonSeguro(await fetch('/admin/mensalidades/remover-pagamento', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ empresa_id: _empAtivaId, competencia, pagamento_id: pagamentoId || '', recalcular_ultimo_mes: true }),
+    }));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    showToast('Pagamento estornado', 'success');
+    await carregarMensalidades();
+  } catch (e) { showToast('Erro: ' + e.message, 'error'); }
+}
+
+// --- PAGAMENTOS & PIX ---
+function renderPagamentosGeral() {
+  const tbody = document.querySelector('#pgGeralTable tbody');
+  const resumo = document.getElementById('pgGeralResumo');
+  if (!tbody) return;
+  const comp = (document.getElementById('pgGeralComp')?.value || '').trim();
+  const busca = (document.getElementById('pgGeralBusca')?.value || '').trim().toLowerCase();
+  const linhas = [];
+  (_mensDados.empresas || []).forEach(emp => {
+    (emp.historico || []).forEach(h => {
+      if (comp && String(h.competencia || '') !== comp) return;
+      if (busca) {
+        const txt = [emp.razao_social, emp.nome_fantasia, h.competencia, h.origem, h.pagamento_id].join(' ').toLowerCase();
+        if (!txt.includes(busca)) return;
+      }
+      linhas.push({ emp, ...h });
+    });
+  });
+  linhas.sort((a, b) => String(b.pago_em || '').localeCompare(String(a.pago_em || '')));
+  const total = linhas.reduce((acc, i) => acc + (Number(i.valor) || 0), 0);
+  if (resumo) resumo.textContent = linhas.length + ' lançamento(s) • Total: ' + formatarMoeda(total);
+  tbody.innerHTML = linhas.slice(0, 300).map(l => {
+    const dt = l.pago_em ? new Date(l.pago_em).toLocaleString('pt-BR') : '-';
+    return '<tr>' +
+      '<td><b>' + escHtml(l.emp.razao_social || l.emp.id) + '</b></td>' +
+      '<td class="mono"><b>' + escHtml(formatarComp(l.competencia)) + '</b></td>' +
+      '<td class="mono">' + (l.valor != null ? formatarMoeda(l.valor) : '-') + '</td>' +
+      '<td class="mono">' + escHtml(dt) + '</td>' +
+      '<td>' + rotuloOrigem(l.origem) + '</td>' +
+      '<td class="mono">' + escHtml(l.pagamento_id || '-') + '</td>' +
+      '<td><button class="btn btn-primary btn-sm" onclick="selecionarEmpresa(\'' + escHtml(l.emp.id) + '\', false, true)">Abrir</button></td>' +
+    '</tr>';
+  }).join('') || '<tr><td colspan="7" style="text-align:center;color:#64748b;">Nenhum pagamento encontrado.</td></tr>';
+}
+
+async function carregarStatusPix() {
+  const box = document.getElementById('pixStatusBox');
+  if (!box) return;
+  try {
+    const r = await jsonSeguro(await fetch('/admin/pix/status'));
+    if (!r.token_configurado) {
+      box.innerHTML = '<span class="badge badge-warning">TOKEN MP NÃO CONFIGURADO</span> Defina <span class="mono">MERCADO_PAGO_ACCESS_TOKEN</span> no <span class="mono">.env</span> para conciliação automática.';
+      return;
+    }
+    const ult = r.ultima_conferencia ? new Date(r.ultima_conferencia).toLocaleString('pt-BR') : 'ainda não rodou';
+    const conf = (r.ultimo_resultado && r.ultimo_resultado.confirmados) ? r.ultimo_resultado.confirmados.length : 0;
+    box.innerHTML = '<span class="badge badge-success">CONCILIAÇÃO ATIVA</span> Última conferência: <b>' + escHtml(ult) + '</b> | Confirmados na última rodada: <b>' + conf + '</b>';
+  } catch (e) { box.textContent = 'Erro ao consultar status Pix: ' + e.message; }
+}
+
+async function conferirPixAgora() {
+  showToast('Consultando Mercado Pago...', 'info');
+  try {
+    const r = await jsonSeguro(await fetch('/admin/pix/conferir', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }));
+    if (!r.sucesso) throw new Error((r.erros && r.erros[0]) || 'não foi possível conferir');
+    const n = (r.confirmados || []).length;
+    showToast(n ? ('✅ ' + n + ' Pix(s) confirmado(s) e liberado(s)!') : 'Nenhum Pix novo pendente de confirmação.', n ? 'success' : 'info');
+    await carregarStatusPix();
+    await carregarMensalidades();
+    await carregarMaquinasLicenca();
+  } catch (e) { showToast('Erro Pix: ' + e.message, 'error'); }
+}
+
+// --- MÁQUINAS, PEDIDOS & CÓDIGOS ---
+async function carregarMaquinasLicenca() {
+  const tbody = document.querySelector('#maquinasLicencaTable tbody');
+  try {
+    const r = await jsonSeguro(await fetch('/admin/licencas-instalacao'));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    _maquinasLista = r.maquinas || [];
+    document.getElementById('kpiMaquinasTotal').textContent = _maquinasLista.length;
+    const vencidas = _maquinasLista.filter(m => m.bloqueada || (m.dias_restantes != null && m.dias_restantes <= 0)).length;
+    document.getElementById('kpiMaquinasVencSub').textContent = vencidas + ' vencida(s)/bloq.';
+    atualizarSeletorRapidoMaquinas();
+
+    tbody.innerHTML = _maquinasLista.map(m => {
+      const mid = String(m.machine_id || '');
+      const eid = String(m.empresa_id || '');
+      const d = m.dias_restantes;
+      let sit = '<span class="badge badge-success">VÁLIDA</span>';
+      if (m.bloqueada) sit = '<span class="badge badge-danger">BLOQUEADA</span>';
+      else if (d != null && d <= 0) sit = '<span class="badge badge-warning">VENCIDA</span>';
+      const vence = m.expira_em ? new Date(m.expira_em).toLocaleDateString('pt-BR') + (d != null ? ' (' + d + 'd)' : '') : '-';
+
+      return '<tr>' +
+        '<td><b>💻 ' + escHtml(m.machine_name || 'Sem nome') + '</b>' +
+          '<div class="sub-id" title="' + escHtml(mid) + '">' + escHtml(mid.slice(0, 16)) + '…' + escHtml(mid.slice(-6)) + '</div>' +
+        '</td>' +
+        '<td>' + (m.empresa_nome ? '<b>' + escHtml(m.empresa_nome) + '</b>' : '<span style="color:#fbbf24;">Sem empresa</span>') +
+          (eid ? '<div class="sub-id">' + escHtml(eid.slice(0, 13)) + '…</div>' : '') +
+        '</td>' +
+        '<td class="mono">' + escHtml(vence) + '</td>' +
+        '<td>' + escHtml(m.renovacoes ?? 0) + '</td>' +
+        '<td>' + sit + '</td>' +
+        '<td style="white-space:nowrap;">' +
+          '<div class="btn-group">' +
+            '<button class="btn btn-primary btn-sm" onclick="usarMaquinaNosGeradores(\'' + escHtml(mid) + '\',\'' + escHtml(eid) + '\')">⚡ Gerar p/ PC</button>' +
+            '<button class="btn btn-success btn-sm" onclick="renovarLicencaMaquina(\'' + escHtml(mid) + '\',\'' + escHtml(m.machine_name || '') + '\')">🔄 +30d</button>' +
+            '<button class="btn ' + (m.bloqueada ? 'btn-warning' : 'btn-danger') + ' btn-sm" onclick="alterarBloqueioMaquina(\'' + escHtml(mid) + '\',' + (!m.bloqueada) + ')">' + (m.bloqueada ? '🔓' : '🔒') + '</button>' +
+            '<button class="btn btn-secondary btn-sm" onclick="trocarEmpresaMaquina(\'' + escHtml(mid) + '\',\'' + escHtml(eid) + '\')" title="Vincular/Trocar empresa">🏢</button>' +
+            '<button class="btn btn-secondary btn-sm" onclick="copiarTexto(\'' + escHtml(mid) + '\')" title="Copiar ID completo">📋</button>' +
+          '</div>' +
+        '</td>' +
+      '</tr>';
+    }).join('') || '<tr><td colspan="6" style="text-align:center;color:#64748b;">Nenhuma máquina ativada ainda.</td></tr>';
+  } catch (e) {
+    tbody.innerHTML = '<tr><td colspan="6" style="color:#fca5a5;">' + escHtml(e.message) + '</td></tr>';
+  }
+}
+
+async function renovarLicencasEmpresa(empresaId) {
+  const emp = (_mensDados.empresas || []).find(e => e.id === empresaId);
+  const nome = emp ? (emp.razao_social || empresaId) : empresaId;
+  if (!confirm('Renovar +30 dias na licença de instalação de todas as máquinas de:\n' + nome + '?')) return;
+  try {
+    const r = await jsonSeguro(await fetch('/admin/licencas/renovar', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ empresa_id: empresaId, dias: 30 }),
+    }));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    showToast(r.aviso || ('✅ ' + (r.renovadas?.length || 0) + ' máquina(s) renovada(s) por +30 dias!'), r.aviso ? 'warning' : 'success');
+    await carregarMaquinasLicenca();
+    await carregarMensalidades();
+  } catch (e) { showToast('Erro: ' + e.message, 'error'); }
+}
+
+async function renovarLicencaMaquina(machineId, nomePc) {
+  if (!confirm('Renovar +30 dias para o computador "' + (nomePc || machineId.slice(0, 12)) + '"?')) return;
+  try {
+    const r = await jsonSeguro(await fetch('/admin/licencas/renovar', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ machine_id: machineId, dias: 30 }),
+    }));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    showToast(r.aviso || '✅ Licença da máquina renovada por +30 dias!', r.aviso ? 'warning' : 'success');
+    await carregarMaquinasLicenca();
+    await carregarMensalidades();
+  } catch (e) { showToast('Erro: ' + e.message, 'error'); }
+}
+
+async function alterarBloqueioMaquina(machineId, bloquear) {
+  if (!confirm((bloquear ? 'BLOQUEAR' : 'DESBLOQUEAR') + ' esta máquina?')) return;
+  try {
+    const r = await jsonSeguro(await fetch('/admin/licencas-instalacao/atualizar', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ machine_id: machineId, bloqueada: bloquear }),
+    }));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    showToast(bloquear ? '🔒 Máquina bloqueada' : '🔓 Máquina desbloqueada', 'success');
+    await carregarMaquinasLicenca();
+  } catch (e) { showToast('Erro: ' + e.message, 'error'); }
+}
+
+async function trocarEmpresaMaquina(machineId, empresaAtual) {
+  const lista = (_mensDados.empresas || []).map(e => e.id + ' — ' + (e.razao_social || '')).join('\n');
+  const nova = prompt('UUID da empresa para esta máquina (vazio = desvincular):\n\n' + lista, empresaAtual || '');
+  if (nova === null) return;
+  try {
+    const r = await jsonSeguro(await fetch('/admin/licencas-instalacao/atualizar', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ machine_id: machineId, empresa_id: nova.trim() }),
+    }));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    showToast('🏢 Empresa vinculada à máquina!', 'success');
+    await carregarMaquinasLicenca();
+    await carregarMensalidades();
+    await carregarCodigosAtivacao();
+  } catch (e) { showToast('Erro: ' + e.message, 'error'); }
+}
+
+async function carregarRenovacoesPedidos() {
+  const tbody = document.querySelector('#pedidosTable tbody');
+  try {
+    const r = await jsonSeguro(await fetch('/admin/renovacoes-pedidos'));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    _pedidosLista = r.pedidos || [];
+    const pend = _pedidosLista.filter(p => p.status === 'pendente').length;
+    document.getElementById('kpiPedidosPend').textContent = pend;
+    const bPed = document.getElementById('badgePedPend');
+    if (bPed) {
+      bPed.style.display = pend > 0 ? 'inline-block' : 'none';
+      bPed.textContent = pend + ' ped.';
+    }
+    if (r.tabela_ausente) {
+      tbody.innerHTML = '<tr><td colspan="7" style="color:#94a3b8;">' + escHtml(r.aviso) + '</td></tr>';
+      return;
+    }
+    tbody.innerHTML = _pedidosLista.map(p => {
+      const mid = String(p.machine_id || '');
+      const sit = p.status === 'liberado' ? '<span class="badge badge-success">LIBERADO</span>' : '<span class="badge badge-warning">PENDENTE</span>';
+      const exp = p.license_expira_em ? new Date(p.license_expira_em).toLocaleDateString('pt-BR') : '-';
+      return '<tr>' +
+        '<td><b>💻 ' + escHtml(p.machine_name || 'Sem nome') + '</b><div class="sub-id">' + escHtml(mid.slice(0, 14)) + '…</div></td>' +
+        '<td>' + (p.empresa_nome ? '<b>' + escHtml(p.empresa_nome) + '</b>' : '<span style="color:#94a3b8;">não vinculada</span>') + '</td>' +
+        '<td class="mono">' + escHtml(exp) + '</td>' +
+        '<td>' + escHtml(p.pedidos ?? 1) + '</td>' +
+        '<td>' + sit + '</td>' +
+        '<td class="mono">' + (p.codigo ? escHtml(p.codigo) : '-') + '</td>' +
+        '<td style="white-space:nowrap;">' +
+          '<button class="btn btn-success btn-sm" onclick="liberarPedido(\'' + escHtml(mid) + '\')">✅ Liberar PC</button> ' +
+          (p.codigo ? '<button class="btn btn-secondary btn-sm" onclick="copiarTexto(\'' + escHtml(p.codigo) + '\')">📋</button>' : '') +
+        '</td>' +
+      '</tr>';
+    }).join('') || '<tr><td colspan="7" style="text-align:center;color:#64748b;">Nenhum pedido de renovação.</td></tr>';
+  } catch (e) {
+    tbody.innerHTML = '<tr><td colspan="7" style="color:#fca5a5;">' + escHtml(e.message) + '</td></tr>';
+  }
+}
+
+async function liberarPedido(machineId) {
+  const ate = document.getElementById('pedAte').value.trim();
+  const dias = parseInt(document.getElementById('pedDias').value || '30', 10);
+  if (!confirm('Liberar este computador agora?')) return;
+  try {
+    const r = await jsonSeguro(await fetch('/admin/renovacoes-pedidos/liberar', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ machine_id: machineId, ate: ate || null, dias }),
+    }));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    showToast('✅ Liberado: ' + (r.liberados?.[0]?.codigo || ''), 'success');
+    await carregarRenovacoesPedidos();
+  } catch (e) { showToast('Erro: ' + e.message, 'error'); }
+}
+
+async function liberarTodosPedidos() {
+  const ate = document.getElementById('pedAte').value.trim();
+  const dias = parseInt(document.getElementById('pedDias').value || '30', 10);
+  if (!confirm('Liberar TODOS os pedidos pendentes?')) return;
+  try {
+    const r = await jsonSeguro(await fetch('/admin/renovacoes-pedidos/liberar', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ todos: true, ate: ate || null, dias }),
+    }));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    showToast('✅ ' + (r.liberados?.length || 0) + ' pedido(s) liberado(s)', 'success');
+    await carregarRenovacoesPedidos();
+  } catch (e) { showToast('Erro: ' + e.message, 'error'); }
+}
+
+async function carregarCodigosAtivacao() {
+  try {
+    const r = await jsonSeguro(await fetch('/admin/codigos-ativacao?limite=300'));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    _codigosLista = r.codigos || [];
+    renderTabelaCodigos();
+  } catch (e) {
+    document.querySelector('#codigosTable tbody').innerHTML =
+      '<tr><td colspan="7" style="color:#fca5a5;">' + escHtml(e.message) + '</td></tr>';
+  }
+}
+
+function renderTabelaCodigos() {
+  const tbody = document.querySelector('#codigosTable tbody');
+  if (!tbody) return;
+  const busca = (document.getElementById('codBusca')?.value || '').trim().toLowerCase();
+  const filtro = document.getElementById('codFiltro')?.value || 'todos';
+  const agora = Date.now();
+
+  const lista = _codigosLista.filter(c => {
+    const vencido = c.expira_em && new Date(c.expira_em).getTime() <= agora;
+    const estado = c.revogado ? 'revogado' : (c.usada_por ? 'usado' : (vencido ? 'vencido' : 'livre'));
+    if (filtro !== 'todos' && estado !== filtro) return false;
+    if (busca) {
+      const txt = [
+        codigoVisivel(c.codigo), c.empresa_nome, c.empresa_fantasia,
+        c.empresa_id_resolvido, c.machine_name, c.machine_id_resolvido, c.observacao,
+      ].join(' ').toLowerCase();
+      if (!txt.includes(busca)) return false;
+    }
+    return true;
+  });
+
+  tbody.innerHTML = lista.map(c => {
+    const vencido = c.expira_em && new Date(c.expira_em).getTime() <= agora;
+    let sit = '<span class="badge badge-success">LIVRE</span>';
+    if (c.revogado) sit = '<span class="badge badge-danger">REVOGADO</span>';
+    else if (c.usada_por) sit = '<span class="badge badge-info">USADO</span>';
+    else if (vencido) sit = '<span class="badge badge-warning">VENCIDO</span>';
+
+    const criado = c.criado_em ? new Date(c.criado_em).toLocaleString('pt-BR') : '-';
+    const usado = c.usada_em ? new Date(c.usada_em).toLocaleString('pt-BR') : '-';
+    const mid = String(c.machine_id_resolvido || c.machine_id || c.usada_por || '');
+    const eid = String(c.empresa_id_resolvido || c.empresa_id || '');
+    const empNome = c.empresa_nome || c.empresa_fantasia || '';
+
+    const empCell = empNome
+      ? '<b>' + escHtml(empNome) + '</b>' + (c.empresa_fantasia && c.empresa_fantasia !== empNome ? '<div style="font-size:0.72rem;color:#94a3b8;">' + escHtml(c.empresa_fantasia) + '</div>' : '') + '<div class="sub-id">' + escHtml(eid.slice(0, 13)) + '…</div>'
+      : (eid ? '<span class="mono">' + escHtml(eid.slice(0, 18)) + '…</span>' : '<span style="color:#64748b;">Sem empresa</span>');
+
+    const maqCell = mid
+      ? (c.machine_name ? '<b>💻 ' + escHtml(c.machine_name) + '</b>' : '<span style="color:#cbd5e1;">💻 Máquina</span>') +
+        '<div class="sub-id" title="' + escHtml(mid) + '">' + escHtml(mid.slice(0, 14)) + '…' + escHtml(mid.slice(-4)) + '</div>'
+      : '<span style="color:#64748b;">-</span>';
+
+    const codVis = codigoVisivel(c.codigo);
+    return '<tr>' +
+      '<td class="mono"><b>' + escHtml(codVis) + '</b></td>' +
+      '<td>' + empCell + '</td>' +
+      '<td>' + maqCell + '</td>' +
+      '<td>' + sit + '</td>' +
+      '<td class="mono">' + escHtml(criado) + '</td>' +
+      '<td class="mono">' + escHtml(usado) + '</td>' +
+      '<td style="white-space:nowrap;">' +
+        '<div class="btn-group">' +
+          '<button class="btn btn-secondary btn-sm" onclick="copiarTexto(\'' + escHtml(codVis) + '\')" title="Copiar código">📋</button>' +
+          (mid ? '<button class="btn btn-primary btn-sm" onclick="usarMaquinaNosGeradores(\'' + escHtml(mid) + '\',\'' + escHtml(eid) + '\')" title="Gerar novo código para esta máquina">⚡</button>' : '') +
+          (c.revogado ? '' : '<button class="btn btn-danger btn-sm" onclick="revogarCodigo(\'' + escHtml(c.codigo) + '\')">Revogar</button>') +
+        '</div>' +
+      '</td>' +
+    '</tr>';
+  }).join('') || '<tr><td colspan="7" style="text-align:center;color:#64748b;">Nenhum código encontrado.</td></tr>';
+}
+
+async function gerarCodigosAtivacao() {
+  const quantidade = parseInt(document.getElementById('codQuantidade').value, 10) || 1;
+  const empresa_id = document.getElementById('codEmpresa').value || '';
+  const dias = parseInt(document.getElementById('codDias').value, 10) || 0;
+  const machine_id = (document.getElementById('codMaquina').value || '').replace(/[^a-fA-F0-9]/g, '').toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(machine_id)) {
+    return showToast('Informe o ID completo do computador (64 caracteres)', 'error');
+  }
+  if (!confirm('Gerar ' + quantidade + ' código(s) de ativação para este computador?')) return;
+  try {
+    const r = await jsonSeguro(await fetch('/admin/codigos-ativacao', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ quantidade, empresa_id, dias, machine_id }),
+    }));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    _codigosGerados = r.codigos || [];
+    const pre = document.getElementById('codigosNovos');
+    pre.style.display = 'block';
+    pre.textContent = _codigosGerados.join('\n');
+    showToast('✅ ' + _codigosGerados.length + ' código(s) gerado(s)!', 'success');
+    await carregarCodigosAtivacao();
+  } catch (e) { showToast('Erro: ' + e.message, 'error'); }
+}
+
+async function copiarCodigosNovos() {
+  if (!_codigosGerados.length) return showToast('Gere um código primeiro', 'warning');
+  await copiarTexto(_codigosGerados.join('\n'));
+}
+
+async function revogarCodigo(codigo) {
+  if (!confirm('Revogar o código ' + codigoVisivel(codigo) + '?')) return;
+  try {
+    const r = await jsonSeguro(await fetch('/admin/codigos-ativacao/revogar', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ codigo }),
+    }));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    showToast('Código revogado', 'success');
+    await carregarCodigosAtivacao();
+  } catch (e) { showToast('Erro: ' + e.message, 'error'); }
+}
+
+function preencherVencimentoOffline(empresaId) {
+  const emp = (_mensDados.empresas || []).find(e => e.id === empresaId);
+  const campo = document.getElementById('offAte');
+  if (!campo || !emp || !emp.dia_vencimento) return;
+  const hoje = new Date();
+  let ano = hoje.getFullYear(), mes = hoje.getMonth() + 1;
+  if (emp.dia_vencimento <= hoje.getDate()) { mes += 1; if (mes > 12) { mes = 1; ano += 1; } }
+  const ult = new Date(ano, mes, 0).getDate();
+  campo.value = ano + '-' + String(mes).padStart(2, '0') + '-' + String(Math.min(emp.dia_vencimento, ult)).padStart(2, '0');
+}
+
+async function gerarCodigoOffline() {
+  const machine_id = (document.getElementById('offMaquina').value || '').replace(/[^a-fA-F0-9]/g, '').toLowerCase();
+  const ate = document.getElementById('offAte').value.trim();
+  const dias = parseInt(document.getElementById('offDias').value || '30', 10);
+  if (!/^[a-f0-9]{64}$/.test(machine_id)) {
+    return showToast('Informe o ID completo do computador (64 caracteres)', 'error');
+  }
+  try {
+    const r = await jsonSeguro(await fetch('/admin/codigo-offline', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ machine_id, ate: ate || null, dias }),
+    }));
+    if (!r.sucesso) throw new Error(r.erro || 'falhou');
+    _ultimoOffline = r.codigo;
+    const pre = document.getElementById('offResultado');
+    pre.style.display = 'block';
+    pre.textContent = r.codigo + '\nVálido até: ' + new Date(r.expira_em).toLocaleDateString('pt-BR') + ' (' + r.dias + ' dia(s))';
+    showToast('⚡ Código offline gerado: ' + r.codigo, 'success');
+  } catch (e) { showToast('Erro: ' + e.message, 'error'); }
+}
+
+async function copiarCodigoOffline() {
+  if (!_ultimoOffline) return showToast('Gere um código offline primeiro', 'warning');
+  await copiarTexto(_ultimoOffline);
+}
+
+async function carregarTudo() {
+  await Promise.all([
+    verificarConexao(),
+    carregarMensalidades(),
+    carregarMaquinasLicenca(),
+    carregarRenovacoesPedidos(),
+    carregarCodigosAtivacao(),
+    carregarStatusPix(),
+  ]);
+}
+
+function iniciar() {
+  const h = (location.hash || '').replace(/^#/, '').toLowerCase();
+  if (h === 'pagamentos' || h === 'licencas' || h === 'mensalidades') abrirAba(h);
+  else if (location.pathname.includes('pagamentos')) abrirAba('pagamentos');
+  carregarTudo();
+  setInterval(verificarConexao, 30000);
+}
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', iniciar);
+else iniciar();
+</script>
+</body>
+</html>

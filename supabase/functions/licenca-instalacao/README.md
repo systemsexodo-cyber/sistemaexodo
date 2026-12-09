@@ -16,11 +16,12 @@ Proteções:
 
 ## Publicar
 
-1. Aplique a migração no banco da nuvem (`020`, `021` e `023` — a `023` cria o
-   vínculo do código com a máquina; rode-a **antes** de publicar a função):
+1. Aplique as migrações no banco da nuvem (`020`, `021`, `023` e `024` — a
+   `023` cria o vínculo do código com a máquina e a `024` a fila de pedidos de
+   renovação; rode-as **antes** de publicar a função):
 
    ```bash
-   supabase db push          # ou cole scripts/migrations/020, 021 e 023 no SQL Editor
+   supabase db push          # ou cole scripts/migrations/020, 021, 023 e 024 no SQL Editor
    ```
 
 2. Configure a chave privada como segredo (a MESMA da licença emergencial,
@@ -51,8 +52,31 @@ Proteções:
 |-------------|------------------------------------------------|-----------|
 | `ativar`    | `machine_id`, `machine_name`, `codigo_ativacao` | `{ documento }` (30 dias) |
 | `renovar`   | `machine_id`                                    | `{ documento }` (só com mensalidade paga) |
+| `liberar`   | `machine_id`, `machine_name`                    | libera pela **própria máquina**, sem login (mensalidade paga); validade até o vencimento |
+| `liberar`   | `machine_id`, `machine_name`, `email`, `senha`  | primeira vez, sem vínculo: escolhe a empresa pelo login |
 | `vincular`  | `machine_id`, `empresa_id`                      | liga o computador à empresa |
 | `consultar` | `machine_id`                                    | status, vencimento e empresa |
+| `solicitar` | `machine_id`, `machine_name`                    | `{ status, codigo?, documento? }` — pedido do cliente |
+
+### Pedido de renovação feito pelo cliente
+
+A tela de ativação tem o botão **Solicitar renovação** (ação `solicitar`). Ele
+resolve os dois casos sem o cliente precisar ligar para o suporte:
+
+1. **Mensalidade em dia** — a função renova na hora e devolve `{ status:
+   "renovado", documento }`, igual ao `renovar`.
+2. **Pagamento pendente ou empresa não vinculada** — o pedido fica na tabela
+   `licencas_renovacao_pedidos` (migração `024`) com `status: "pendente"`.
+
+O suporte atende a fila com `tools/licencas/atender_renovacoes.js`, que grava
+na linha do pedido um código curto `EXO-OFF-XXXXXX-XXXXXX` preso ao
+`machine_id`. Na próxima vez que o cliente tocar no botão, a função devolve
+`{ status: "liberado", codigo }`; o app confere o MAC (só aquele computador
+consegue usar), grava a liberação e abre o sistema.
+
+Quem libera sempre é o dono da chave (o código é gerado localmente pelo
+utilitário). O cliente só inicia o pedido — não consegue liberar a própria
+máquina.
 
 ### Código de ativação (por venda)
 
@@ -64,10 +88,10 @@ na tabela `licencas_ativacao` (migração `021`). O código:
   não passam as duas);
 - pode estar preso a uma empresa (`empresa_id`) — a licença já nasce vinculada,
   e a renovação confere a mensalidade dessa empresa;
-- pode estar preso a um computador (`machine_id`, migração `023`) — emitido com
-  `--maquina`, só aquela máquina o consome; nas demais a função responde
-  `403 codigo_outra_maquina`. Sem `machine_id` (código antigo ou gerado sem
-  `--maquina`) ele continua valendo para qualquer computador, sempre uso único;
+- está sempre preso a um computador (`machine_id`, migração `023`): só aquela
+  máquina o consome, nas demais a função responde `403 codigo_outra_maquina`;
+  código sem `machine_id` é recusado com `403 codigo_sem_maquina` — sem a
+  coluna (migração pendente) a função falha fechada com `503 migracao_pendente`;
 - pode ser revogado (`revogado`) ou ter prazo (`expira_em`).
 
 Gere os códigos com `tools/licencas/gerar_codigos_ativacao.js`
@@ -93,6 +117,7 @@ lida bem com o PEM multilinha.
    docker exec -i supabase-db psql -U postgres -v ON_ERROR_STOP=1 < 020_licencas_instalacao.sql
    docker exec -i supabase-db psql -U postgres -v ON_ERROR_STOP=1 < 021_codigos_ativacao.sql
    docker exec -i supabase-db psql -U postgres -v ON_ERROR_STOP=1 < 023_codigos_ativacao_maquina.sql
+   docker exec -i supabase-db psql -U postgres -v ON_ERROR_STOP=1 < 024_pedidos_renovacao_licenca.sql
    ```
 
 2. Copie a função para o volume servido pelo Edge Runtime:

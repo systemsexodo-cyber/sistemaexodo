@@ -21,6 +21,7 @@ import 'package:sistema_exodo_novo/services/fila_producao_service.dart';
 import 'package:sistema_exodo_novo/utils/numeracao_venda.dart';
 import 'package:sistema_exodo_novo/utils/identidade_caixa.dart';
 import 'package:sistema_exodo_novo/utils/perfis_tributarios_merge.dart';
+import 'package:sistema_exodo_novo/utils/endereco_pedido.dart';
 // Só os tipos usados na resolução de conflitos (as consultas nomeadas): os
 // nomes do pacote não entram no arquivo inteiro para não colidir com os do app.
 import 'package:postgres/postgres.dart' show Session, Sql;
@@ -186,6 +187,31 @@ class ResultadoMigracaoImpostos {
   int get alterados => convertidos + preenchidos;
 
   bool get tocouEmOutraEmpresa => deOutraEmpresa > 0;
+}
+
+/// Resultado da rotina que cria as contas a pagar que faltam das notas de
+/// entrada já processadas.
+class ResultadoGeracaoContasNotasEntrada {
+  const ResultadoGeracaoContasNotasEntrada({
+    required this.notasProcessadas,
+    required this.criadas,
+    required this.valorTotal,
+    required this.simulado,
+  });
+
+  /// Notas de entrada em `processada` na base.
+  final int notasProcessadas;
+
+  /// Notas processadas que ainda não tinham conta a pagar.
+  final int criadas;
+
+  /// Soma do valor dessas notas.
+  final double valorTotal;
+
+  /// `true` quando só contou, sem gravar (prévia da tela).
+  final bool simulado;
+
+  bool get temAlgoAGerar => criadas > 0;
 }
 
 class DataService extends ChangeNotifier {
@@ -2063,6 +2089,7 @@ class DataService extends ChangeNotifier {
     _realtimeSync.parar();
     unawaited(NeonRealtimeService.instance.parar());
     _lanRefreshTimer?.cancel();
+    _vigiaMesasTimer?.cancel();
     unawaited(_lanRealtime.parar());
     super.dispose();
   }
@@ -2075,6 +2102,9 @@ class DataService extends ChangeNotifier {
   @override
   void notifyListeners() {
     if (_descartado) return;
+    // Mantém a lista de clientes disponível para as impressões, que recebem
+    // só o Pedido e precisam completar endereço cortado.
+    EnderecoPedido.usarClientes(_clientes);
     _versaoNotificacoes++;
     super.notifyListeners();
   }
@@ -2687,6 +2717,34 @@ class DataService extends ChangeNotifier {
     _programarProximoSync(); // Iniciar backup diário automático
     _iniciarBackupDiario();
     _iniciarResumoDiario();
+    _iniciarVigiaMesas();
+  }
+
+  Timer? _vigiaMesasTimer;
+
+  /// Vigia de reserva das mesas/comandas.
+  ///
+  /// O push do Realtime entrega a mudança em ~1 s, mas ele NÃO é a única
+  /// garantia: este timer puxa só a tabela `mesas_comandas` a cada 5 s, com o
+  /// Realtime ligado ou não — a mesa aberta no celular aparece no PC (e
+  /// vice-versa) em segundos, em vez de esperar o ciclo pesado (60 s no
+  /// celular).
+  void _iniciarVigiaMesas() {
+    _vigiaMesasTimer?.cancel();
+    _vigiaMesasTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (_descartado ||
+          _isOffline ||
+          _syncEmAndamento ||
+          _currentEmpresaId == null) {
+        return;
+      }
+      // O RealTime costuma antecipar a puxada, mas NÃO pode ser a única
+      // garantia: com o socket "ativo" e sem eventos chegando (WebSocket
+      // pendurado, nuvem reiniciada), a mesa lançada no celular nunca aparecia
+      // no PC. Por isso esta puxada continua rodando mesmo com o Realtime
+      // ligado — é só uma tabela, então o custo é pequeno.
+      unawaited(_sincronizarSilenciosamente(tabelas: {'mesas_comandas'}));
+    });
   }
 
   Timer? _backupDiarioTimer;
@@ -7404,6 +7462,18 @@ class DataService extends ChangeNotifier {
     return null;
   }
 
+  /// Carimba com a empresa aberta produtos que vieram sem `empresa_id` (não
+  /// ficam "sem dono" e não vazam para outra empresa). Retorna o mesmo objeto
+  /// quando já tem dono ou não há empresa aberta.
+  Produto _carimbarEmpresaSeVazio(Produto produto) {
+    if ((produto.empresaId == null || produto.empresaId!.isEmpty) &&
+        _currentEmpresaId != null &&
+        _currentEmpresaId!.isNotEmpty) {
+      return produto.copyWith(empresaId: _currentEmpresaId);
+    }
+    return produto;
+  }
+
   /// Só os produtos da empresa aberta — os de outra empresa ficam de fora e o
   /// descarte é contado (e resumido no log, sem uma linha por item).
   List<Produto> somenteProdutosDaEmpresaAberta(
@@ -7531,7 +7601,18 @@ class DataService extends ChangeNotifier {
       // Atualizar o produto na lista
       _produtos[index] = produto;
       if (notify) notifyListeners();
-      _marcarSujo(LocalStorageService.keyProdutos);
+      // A linha gravada logo abaixo é a que persiste a alteração. Marcar a
+      // coleção INTEIRA como suja aqui fazia o salvamento de fundo reescrever
+      // todos os produtos (milhares de linhas) depois de CADA baixa de estoque
+      // de venda — o banco local ficava ocupado e a divisão de conta esperava
+      // a fila para pegar o número do próximo lançamento. Só a baixa de
+      // estoque (gravação parcial de colunas, sem upsert da linha) continua
+      // marcando a coleção, para manter a rede de segurança.
+      if (soEstoque) {
+        _marcarSujo(LocalStorageService.keyProdutos);
+      } else {
+        _persistirLinhaLocal(LocalStorageService.keyProdutos, produto.toMap());
+      }
 
       if (_emLoteEmMassa) {
         // Modo lote (ajuste em massa): acumula para gravar e sincronizar tudo
@@ -9279,6 +9360,113 @@ class DataService extends ChangeNotifier {
 
   // ============ CRUD NotaEntrada ============
 
+  /// Cria o título a pagar da nota de entrada PROCESSADA (um por nota).
+  ///
+  /// Antes o Financeiro ficava sem a dívida do fornecedor: a nota baixava o
+  /// estoque e alguém tinha que criar a conta a pagar na mão. Rascunho não gera
+  /// nada. O XML não traz o vencimento, então o padrão é 30 dias depois da
+  /// emissão (o operador ajusta no Financeiro quando o boleto é outro).
+  Future<void> _gerarContaPagarDaNotaEntrada(NotaEntrada nota) async {
+    if (nota.status != 'processada') return;
+    if (_contasPagar.any((c) => c.notaEntradaId == nota.id)) return;
+
+    final valor = _valorDaNotaEntrada(nota);
+    if (valor <= 0.01) return;
+
+    final emissao =
+        nota.dataEmissao ?? nota.dataProcessamento ?? DateTime.now();
+    final fornecedor = (nota.fornecedorNome ?? '').trim();
+    final conta = ContaPagar(
+      id: 'CP-NE-${nota.id}',
+      numero: 'CP-${nota.numeroNota}',
+      tipo: TipoContaPagar.notaEntrada,
+      categoria: 'Mercadorias',
+      descricao:
+          'Nota de entrada ${nota.numeroNota}'
+          '${fornecedor.isEmpty ? '' : ' - $fornecedor'}',
+      observacoes: 'Gerada automaticamente pela entrada de mercadorias',
+      valor: valor,
+      dataVencimento: emissao.add(const Duration(days: 30)),
+      notaEntradaId: nota.id,
+      notaEntradaNumero: nota.numeroNota,
+      fornecedorId: nota.fornecedorCNPJ,
+      fornecedorNome: fornecedor.isEmpty ? null : fornecedor,
+    );
+    await addContaPagar(conta);
+    debugPrint(
+      '>>> [Financeiro] Conta a pagar ${conta.numero} criada pela nota de entrada',
+    );
+  }
+
+  /// Valor da dívida da nota: total do XML ou soma de quantidade × custo.
+  double _valorDaNotaEntrada(NotaEntrada nota) {
+    final total = nota.valorTotal ?? 0;
+    if (total > 0.01) return total;
+    return nota.itens.fold<double>(
+      0.0,
+      (soma, item) => soma + (item.quantidade * item.precoCusto),
+    );
+  }
+
+  /// Gera as contas a pagar que faltam para as notas de entrada já
+  /// processadas antes da geração automática existir.
+  ///
+  /// Só olha notas `processada`, pula as que já têm conta ligada (por
+  /// `notaEntradaId`) e as sem valor. Com [simular] conta sem gravar, para a
+  /// tela mostrar a prévia antes de o operador confirmar.
+  Future<ResultadoGeracaoContasNotasEntrada>
+  gerarContasPagarFaltantesNotasEntrada({bool simular = false}) async {
+    final processadas = _notasEntrada
+        .where((n) => n.status == 'processada')
+        .toList();
+    var criadas = 0;
+    var valorTotal = 0.0;
+
+    for (final nota in processadas) {
+      if (_contasPagar.any((c) => c.notaEntradaId == nota.id)) continue;
+      final valor = _valorDaNotaEntrada(nota);
+      if (valor <= 0.01) continue;
+      criadas++;
+      valorTotal += valor;
+      if (!simular) await _gerarContaPagarDaNotaEntrada(nota);
+    }
+
+    debugPrint(
+      '>>> [Financeiro] Notas de entrada sem conta: $criadas '
+      '(${valorTotal.toStringAsFixed(2)})${simular ? ' [prévia]' : ''}',
+    );
+    return ResultadoGeracaoContasNotasEntrada(
+      notasProcessadas: processadas.length,
+      criadas: criadas,
+      valorTotal: valorTotal,
+      simulado: simular,
+    );
+  }
+
+  /// Cancela a conta a pagar ligada à nota (se ainda não foi paga).
+  ///
+  /// Nota cancelada/excluída deixando o título em aberto colocava uma dívida
+  /// que não existe mais no Financeiro.
+  Future<void> _cancelarContaPagarDaNotaEntrada(
+    String notaId, {
+    String motivo = 'nota de entrada cancelada',
+  }) async {
+    for (final conta in _contasPagar) {
+      if (conta.notaEntradaId != notaId) continue;
+      if (conta.status == StatusContaPagar.cancelado ||
+          conta.status == StatusContaPagar.pago) {
+        continue;
+      }
+      await updateContaPagar(
+        conta.copyWith(
+          status: StatusContaPagar.cancelado,
+          observacoes: '${conta.observacoes ?? ''} ($motivo)'.trim(),
+        ),
+      );
+      debugPrint('>>> [Financeiro] Conta ${conta.numero} cancelada: $motivo');
+    }
+  }
+
   Future<void> addNotaEntrada(NotaEntrada nota) async {
     _notasEntrada.add(nota);
     // Notificar listeners IMEDIATAMENTE para atualizar a UI
@@ -9299,6 +9487,9 @@ class DataService extends ChangeNotifier {
       nota.toMap(),
     );
     _sincronizarNotasComDrive();
+
+    // Financeiro: nota processada já sai com o título a pagar do fornecedor.
+    await _gerarContaPagarDaNotaEntrada(nota);
   }
 
   void updateNotaEntrada(NotaEntrada nota) {
@@ -9312,10 +9503,13 @@ class DataService extends ChangeNotifier {
         SupabaseService.tableNotasEntrada,
         nota.toMap(),
       );
+      // Rascunho que virou PROCESSADA também gera a conta a pagar.
+      unawaited(_gerarContaPagarDaNotaEntrada(nota));
     }
   }
 
   void deleteNotaEntrada(String notaId) {
+    unawaited(_cancelarContaPagarDaNotaEntrada(notaId));
     _notasEntrada.removeWhere((n) => n.id == notaId);
     // Exclusão real no banco local (senão volta no boot).
     _removerLinhaLocal(LocalStorageService.keyNotasEntrada, notaId);
@@ -9387,6 +9581,9 @@ class DataService extends ChangeNotifier {
       }
     }
 
+    // O título do fornecedor não pode continuar em aberto sem a nota.
+    await _cancelarContaPagarDaNotaEntrada(notaId);
+
     // Excluir completamente a nota para permitir reprocessamento
     _notasEntrada.removeWhere((n) => n.id == notaId);
 
@@ -9403,6 +9600,7 @@ class DataService extends ChangeNotifier {
   }
 
   // ============ CRUD PedidoCompra ============
+
 
   /// Busca um pedido de compra pelo id (ou `null` se não existir mais).
   PedidoCompra? pedidoCompraPorId(String id) {
@@ -10941,6 +11139,70 @@ class DataService extends ChangeNotifier {
       status: ServicoRealizado.statusCancelado,
       updatedAt: DateTime.now(),
     );
+    await updateServicoRealizado(atualizado);
+    return atualizado;
+  }
+
+  /// Busca um serviço realizado pelo ID.
+  ServicoRealizado? servicoRealizadoPorId(String servicoId) {
+    final index = _servicosRealizados.indexWhere((s) => s.id == servicoId);
+    return index != -1 ? _servicosRealizados[index] : null;
+  }
+
+  /// Recebe um valor parcial ou total de um serviço.
+  /// Atualiza os pagamentos e, se zerar o pendente, muda o status para 'Recebido'.
+  Future<ServicoRealizado?> receberServicoValor({
+    required String servicoId,
+    required double valor,
+    required TipoPagamento tipo,
+    required String? nomePagador,
+    double? valorEntregue,
+    double? troco,
+  }) async {
+    final index = _servicosRealizados
+        .indexWhere((s) => s.id == servicoId);
+    if (index == -1) return null;
+    final servico = _servicosRealizados[index];
+
+    final recebidoEm = DateTime.now();
+    final pagamentos = servico.pagamentos.map((p) {
+      if (p.recebido) return p;
+      return p.copyWith(
+        recebido: true,
+        dataRecebimento: recebidoEm,
+        nomePagador: nomePagador ?? p.nomePagador,
+        valor: p.valor, // manutenção de valor original
+        troco: p.troco, // manutenção de troco original
+      );
+    }).toList();
+
+    // Cria novo pagamento se não houver pagamentos ainda
+    final List<PagamentoPedido> novosPagamentos;
+    if (servico.pagamentos.isEmpty) {
+      novosPagamentos = [
+        PagamentoPedido(
+          id: '${recebidoEm.millisecondsSinceEpoch}_pg',
+          tipo: tipo,
+          valor: valor,
+          recebido: true,
+          dataRecebimento: recebidoEm,
+          nomePagador: nomePagador,
+        ),
+      ];
+    } else {
+      novosPagamentos = pagamentos;
+    }
+
+    final atualizado = servico.copyWith(
+      pagamentos: novosPagamentos,
+      descontoTotal: 0,
+      status: servico.valorPendente <= valor + 0.009
+          ? ServicoRealizado.statusRecebido
+          : servico.status,
+      dataConclusao: servico.dataConclusao ?? recebidoEm,
+      updatedAt: recebidoEm,
+    );
+
     await updateServicoRealizado(atualizado);
     return atualizado;
   }
@@ -13085,6 +13347,21 @@ class DataService extends ChangeNotifier {
   /// sem permissão no contador ou bloco esgotado offline). Nesse caso o chamador
   /// cai na numeração antiga e o sincronizador renumera qualquer repetido que
   /// subir — nenhuma venda é perdida.
+  /// Fila de gravação dos blocos de numeração (uma por tipo), fora do caminho
+  /// da venda. Ver [_gravarFaixaEmFila].
+  final Map<String, Future<void>> _filaGravacaoFaixa = {};
+
+  void _gravarFaixaEmFila(
+    String tipo,
+    FaixaNumeracao faixa,
+    String empresaId,
+  ) {
+    final anterior = _filaGravacaoFaixa[tipo] ?? Future<void>.value();
+    _filaGravacaoFaixa[tipo] = anterior
+        .then((_) => _faixas.salvarLocal(faixa, empresaId))
+        .catchError((_) {});
+  }
+
   Future<String?> _proximoNumeroDaFaixa(String tipo) async {
     final empresaId = (_currentEmpresaId ?? '').trim();
     if (empresaId.isEmpty) return null;
@@ -13123,7 +13400,14 @@ class DataService extends ChangeNotifier {
       } else {
         _faixaPedidoAtual = avancada;
       }
-      await _faixas.salvarLocal(avancada, empresaId);
+      // Gravação do bloco FORA do caminho da venda.
+      //
+      // Antes esta gravação era aguardada: com o banco local ocupado gravando
+      // a base inteira (salvamento de fundo), o número do próximo atendimento
+      // esperava a fila — era parte do "demora para lançar" na divisão de
+      // conta (que pede dois números seguidos). A fila abaixo preserva a ordem
+      // e a última gravação é sempre o bloco mais avançado.
+      _gravarFaixaEmFila(tipo, avancada, empresaId);
       final prefixo = tipo == 'venda' ? 'VND' : 'PED';
       return '$prefixo-${numero.toString().padLeft(4, '0')}';
     } catch (e) {
@@ -14649,7 +14933,10 @@ class DataService extends ChangeNotifier {
         int parseErros = 0;
         for (final map in rawProdutos) {
           try {
-            novos.add(Produto.fromMap(map as Map<String, dynamic>));
+            final produto = _carimbarEmpresaSeVazio(
+              Produto.fromMap(map as Map<String, dynamic>),
+            );
+            novos.add(produto);
           } catch (e) {
             parseErros++;
             debugPrint(
@@ -15897,7 +16184,10 @@ class DataService extends ChangeNotifier {
         final parseados = <Produto>[];
         for (final registro in produtosMap) {
           try {
-            parseados.add(Produto.fromMap(registro));
+            final produto = _carimbarEmpresaSeVazio(
+              Produto.fromMap(registro),
+            );
+            parseados.add(produto);
           } catch (e) {
             debugPrint(
               '>>> [Cache local] ⚠️ Produto ignorado '
@@ -16576,8 +16866,15 @@ class DataService extends ChangeNotifier {
       final index = _mesasComandas.indexWhere((m) => m.id == novo.id);
       if (index != -1) {
         final existente = _mesasComandas[index];
-        // Merge inteligente: Preferir a versão com updatedAt mais recente
-        if (novo.updatedAt.isAfter(existente.updatedAt)) {
+        // Merge inteligente: Preferir a versão com updatedAt mais recente.
+        // EXCEÇÃO: celular e PC podem estar com relógios diferentes. Quando a
+        // versão da nuvem tem MAIS itens numa mesa aberta, ela é claramente a
+        // mais nova (alguém lançou item) e precisa entrar mesmo que o carimbo
+        // local pareça maior — era isso que segurava o item lançado no celular.
+        final itensNovosNaNuvem = novo.status == 'Aberta' &&
+            existente.status == 'Aberta' &&
+            novo.itens.length > existente.itens.length;
+        if (novo.updatedAt.isAfter(existente.updatedAt) || itensNovosNaNuvem) {
           // Verificar se tem itens novos em mesa aberta antes de atualizar
           if (novo.status == 'Aberta' &&
               novo.itens.length > existente.itens.length) {

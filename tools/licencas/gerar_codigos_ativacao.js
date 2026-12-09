@@ -1,23 +1,22 @@
 #!/usr/bin/env node
 'use strict';
 
-// Gera CÓDIGOS DE ATIVAÇÃO por venda (uso único, em um computador).
+// Gera CÓDIGOS DE ATIVAÇÃO presos a UM computador (uso único).
 //
 // Uso:
-//   node tools/licencas/gerar_codigos_ativacao.js --quantidade 5
-//   node tools/licencas/gerar_codigos_ativacao.js --quantidade 1 --empresa <uuid>
-//   node tools/licencas/gerar_codigos_ativacao.js --quantidade 1 --maquina <64 hex>
-//   node tools/licencas/gerar_codigos_ativacao.js --quantidade 10 --dias 90
-//   node tools/licencas/gerar_codigos_ativacao.js --quantidade 5 --sql
+//   node tools/licencas/gerar_codigos_ativacao.js --maquina <64 hex>
+//   node tools/licencas/gerar_codigos_ativacao.js --maquina <64 hex> --empresa <uuid>
+//   node tools/licencas/gerar_codigos_ativacao.js --maquina <64 hex> --quantidade 5
+//   node tools/licencas/gerar_codigos_ativacao.js --maquina <64 hex> --dias 90
+//   node tools/licencas/gerar_codigos_ativacao.js --maquina <64 hex> --sql
 //
 // Sem `--sql` o script grava direto na nuvem (tabela licencas_ativacao) usando
 // SUPABASE_URL + chave de serviço. A chave é lida das variáveis de ambiente ou
 // do `.env` do projeto (nunca fica no código).
 //
-// Cada código pode ser usado UMA vez. Sem `--maquina` ele vale para QUALQUER
-// computador (o primeiro a ativar consome). Com `--maquina <ID da tela de
-// ativação>` ele só é aceito por aquela máquina, em qualquer outra a nuvem
-// responde 403 `codigo_outra_maquina`.
+// `--maquina` é OBRIGATÓRIO: o código só é aceito na máquina cujo ID aparece na
+// tela de ativação; em qualquer outra a nuvem responde 403 `codigo_outra_maquina`.
+// Cada código também é de uso único (o primeiro a ativar consome).
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -115,7 +114,7 @@ async function main() {
       '\nGerador de códigos de ativação Êxodo\n\n' +
         '  --quantidade, -q  quantos códigos gerar (padrão 1)\n' +
         '  --empresa, -e     amarra o código a uma empresa (UUID)\n' +
-        '  --maquina, -m     amarra o código a UM computador (ID de 64 hex da tela de ativação)\n' +
+        '  --maquina, -m     OBRIGATÓRIO: computador que pode usar o código (ID de 64 hex da tela de ativação)\n' +
         '  --dias, -d        prazo para o código ser usado (0 = sem prazo)\n' +
         '  --sql             só imprime o SQL (para colar no Supabase)\n',
     );
@@ -126,7 +125,13 @@ async function main() {
     throw new Error('Informe --quantidade entre 1 e 500.');
   }
 
-  if (args.maquina && !/^[a-f0-9]{64}$/.test(args.maquina)) {
+  if (!args.maquina) {
+    throw new Error(
+      'Informe --maquina: o código de ativação só pode ser emitido para um computador. ' +
+        'Use o ID de 64 caracteres exibido na tela de ativação.',
+    );
+  }
+  if (!/^[a-f0-9]{64}$/.test(args.maquina)) {
     throw new Error(
       '--maquina deve ser o ID de 64 caracteres hexadecimais exibido na tela de ativação.',
     );
@@ -146,9 +151,8 @@ async function main() {
       ? new Date(Date.now() + args.dias * 86400000).toISOString()
       : null;
 
-  const observacoes = [];
+  const observacoes = [`preso ao computador ${args.maquina}`];
   if (args.empresa) observacoes.push('venda com empresa vinculada');
-  if (args.maquina) observacoes.push(`preso ao computador ${args.maquina}`);
   const observacao = observacoes.join(' | ');
 
   const gerados = [];
@@ -211,28 +215,20 @@ async function main() {
     'CÓDIGOS DE ATIVAÇÃO ÊXODO — uso único, um por computador',
     `Gerados em: ${new Date().toLocaleString('pt-BR')}`,
     args.empresa ? `Empresa: ${args.empresa}` : 'Empresa: (vinculada no primeiro login)',
-    args.maquina
-      ? `Computador: ${args.maquina} (só ele pode usar estes códigos)`
-      : 'Computador: qualquer um (o primeiro a ativar consome)',
+    `Computador: ${args.maquina} (só ele pode usar estes códigos)`,
     expiraEm
       ? `Usar até: ${new Date(expiraEm).toLocaleString('pt-BR')}`
       : 'Sem prazo para usar',
     '',
     ...gerados.map((item) => item.exibicao),
     '',
-    args.maquina
-      ? 'Cada código ativa SOMENTE o computador acima, por 30 dias. Entregue um código por venda.'
-      : 'Cada código ativa UM computador por 30 dias. Entregue um código por venda.',
+    'Cada código ativa SOMENTE o computador acima, por 30 dias. Entregue um código por venda.',
   ];
   fs.writeFileSync(arquivo, linhasArquivo.join('\n'), { flag: 'wx' });
 
   console.log('\nCódigos gerados:');
   for (const item of gerados) console.log('  ' + item.exibicao);
-  console.log(
-    args.maquina
-      ? `\nPreso ao computador: ${args.maquina}`
-      : '\nSem vínculo de computador: qualquer PC pode usar (uso único). Use --maquina para prender a um PC.',
-  );
+  console.log(`\nPreso ao computador: ${args.maquina}`);
   console.log('\nArquivo salvo em: ' + arquivo + '\n');
 }
 

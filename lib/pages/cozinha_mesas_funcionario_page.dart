@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
@@ -16,8 +17,10 @@ import 'package:sistema_exodo_novo/models/departamento.dart';
 import 'package:sistema_exodo_novo/models/adicional_produto.dart';
 import 'package:sistema_exodo_novo/models/conta_pagar.dart';
 import 'package:sistema_exodo_novo/pages/historico_operacoes_page.dart';
+import 'package:sistema_exodo_novo/services/fila_impressao_service.dart';
 import 'package:sistema_exodo_novo/services/mesa_comanda_pdf_service.dart';
 import 'package:sistema_exodo_novo/services/producao_pdf_service.dart';
+import 'package:sistema_exodo_novo/utils/mobile_ux.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
@@ -27,6 +30,95 @@ import 'dart:typed_data';
 const uuid = Uuid();
 
 /// Página simplificada de cozinha/bar e mesas para funcionários
+/// Quantidade como texto: "2" para item inteiro e "0,534 kg" para o que é
+/// vendido por peso/volume.
+String textoQuantidadeProduto(Produto produto, num qtd) {
+  final valor = qtd.toDouble();
+  final unidade = produto.unidadeMedidaVenda.trim();
+  if (valor == valor.roundToDouble() &&
+      (!produto.vendaFracionada || unidade.toLowerCase() == 'unidade')) {
+    return valor.toInt().toString();
+  }
+  final numero = NumberFormat('#,##0.###', 'pt_BR').format(valor);
+  return unidade.isEmpty ? numero : '$numero $unidade';
+}
+
+/// Pede o peso/volume de um produto vendido a granel (kg, g, L, ml...) e
+/// devolve a quantidade digitada na unidade do cadastro. `null` = cancelado.
+///
+/// O preço cadastrado é por essa mesma unidade, então o subtotal do item já
+/// sai certo com qualquer quantidade.
+Future<double?> pedirQuantidadePorPeso(
+  BuildContext context,
+  Produto produto,
+) async {
+  final unidade = produto.unidadeMedidaVenda.trim().isEmpty
+      ? 'kg'
+      : produto.unidadeMedidaVenda.trim();
+  final moeda = NumberFormat.currency(locale: 'pt_BR', symbol: 'R\$');
+  final controller = TextEditingController(text: '1');
+  double? ler(String texto) {
+    final numero = double.tryParse(texto.trim().replaceAll(',', '.'));
+    if (numero == null || numero <= 0) return null;
+    return numero;
+  }
+
+  final escolhido = await showDialog<double>(
+    context: context,
+    builder: (context) => AlertDialog(
+      backgroundColor: const Color(0xFF1E1E2E),
+      title: Text(
+        'Peso/volume\n${produto.nome}',
+        style: const TextStyle(color: Colors.white, fontSize: 15),
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'Preço: ${moeda.format(produto.precoAtual)} por $unidade',
+            style: const TextStyle(color: Colors.grey, fontSize: 12),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: controller,
+            autofocus: true,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            style: const TextStyle(color: Colors.white),
+            decoration: InputDecoration(
+              labelText: 'Quantidade ($unidade)',
+              labelStyle: const TextStyle(color: Colors.orangeAccent),
+              hintText: '0,534',
+              hintStyle: const TextStyle(color: Colors.grey),
+            ),
+            onSubmitted: (valor) {
+              final numero = ler(valor);
+              if (numero != null) Navigator.pop(context, numero);
+            },
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancelar', style: TextStyle(color: Colors.grey)),
+        ),
+        TextButton(
+          onPressed: () {
+            final numero = ler(controller.text);
+            if (numero == null) return;
+            Navigator.pop(context, numero);
+          },
+          child:
+              const Text('Adicionar', style: TextStyle(color: Colors.orange)),
+        ),
+      ],
+    ),
+  );
+  controller.dispose();
+  return escolhido;
+}
+
 class CozinhaMesasFuncionarioPage extends StatefulWidget {
   final int abaInicial; // 0 para Mesas, 1 para Comandas
   /// Mesa/comanda a abrir JÁ no detalhe ao entrar. Usado pelo atalho do PDV
@@ -48,6 +140,39 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
   final _buscaController = TextEditingController();
   final Set<String> _comandasExpandidas = {}; // Necessário para partes não refatoradas
   String? _hoveredId; // Para efeitos visuais de hover
+
+  /// Troca o card em destaque (hover) SEM reconstruir a tela no meio do
+  /// evento do mouse.
+  ///
+  /// `MouseRegion.onEnter/onExit` rodam durante a atualização dos dispositivos
+  /// do MouseTracker. Chamar `setState` ali dentro dispara o assert
+  /// `!_debugDuringDeviceUpdate` e o hit test seguinte estoura em
+  /// `RenderSliverMultiBoxAdaptor.childMainAxisPosition` (layoutOffset nulo) —
+  /// era isso que derrubava a tela de mesas/comandas ao passar o mouse sobre
+  /// os quadros. Agora o rebuild acontece depois do frame.
+  void _definirHover(String? id) {
+    if (_hoveredId == id) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _hoveredId == id) return;
+      setState(() => _hoveredId = id);
+    });
+  }
+  /// Devolve a versão mais recente da mesa/comanda selecionada.
+  ///
+  /// `_mesaSelecionada` guarda o objeto do instante do toque. Quando o
+  /// pagamento é feito pelo celular, o sync substitui o objeto dentro de
+  /// `dataService.mesasComandas`; a referência antiga continuaria na tela e o
+  /// pagamento só aparecia ao sair e entrar na mesa. Resolver pelo id a cada
+  /// build mantém o detalhe sempre atualizado.
+  MesaComanda? _mesaSelecionadaAtual(DataService dataService) {
+    final selecionada = _mesaSelecionada;
+    if (selecionada == null) return null;
+    for (final item in dataService.mesasComandas) {
+      if (item.id == selecionada.id) return item;
+    }
+    return selecionada;
+  }
+
   bool _atrelarComandaAMesa = false;
 
   /// Modo toque (celular/tablet/telas touch): layout com botões grandes e
@@ -170,6 +295,7 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
   @override
   Widget build(BuildContext context) {
     final dataService = Provider.of<DataService>(context, listen: true);
+    final mesaAtual = _mesaSelecionadaAtual(dataService);
     
     return DefaultTabController(
       length: 2,
@@ -182,7 +308,7 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
             'Mesas/Comandas',
             style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
           ),
-          leading: _mesaSelecionada != null 
+          leading: mesaAtual != null 
             ? IconButton(
                 icon: const Icon(Icons.arrow_back), 
                 onPressed: () => setState(() => _mesaSelecionada = null)
@@ -208,7 +334,7 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
               },
             ),
           ],
-          bottom: _mesaSelecionada == null ? TabBar(
+          bottom: mesaAtual == null ? TabBar(
             onTap: (index) {
               setState(() {
                 _tipoSelecionado = index == 0 ? TipoControle.mesa : TipoControle.comanda;
@@ -224,14 +350,22 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
           ) : null,
         ),
         body: SafeArea(
-          child: _mesaSelecionada != null 
-            ? _buildDetalhesMesaComanda(_mesaSelecionada!, dataService)
+          child: mesaAtual != null 
+            ? _buildDetalhesMesaComanda(mesaAtual, dataService)
             : _buildListaMesasQuadros(dataService),
         ),
-        floatingActionButton: _mesaSelecionada == null ? FloatingActionButton.extended(
-          onPressed: () => _tipoSelecionado == TipoControle.mesa 
-            ? _abrirNovaMesa(context, dataService) 
-            : _abrirNovaComanda(context, dataService),
+        floatingActionButton: mesaAtual == null ? FloatingActionButton.extended(
+          onPressed: () {
+            // No celular a abertura é uma folha com os números livres: dois
+            // toques e a mesa já entra no lançamento de itens.
+            if (ehCelular(context)) {
+              _abrirAberturaRapida(context, dataService);
+            } else if (_tipoSelecionado == TipoControle.mesa) {
+              _abrirNovaMesa(context, dataService);
+            } else {
+              _abrirNovaComanda(context, dataService);
+            }
+          },
           icon: const Icon(Icons.add),
           label: Text(_tipoSelecionado == TipoControle.mesa ? 'Nova Mesa' : 'Nova Comanda'),
           backgroundColor: _tipoSelecionado == TipoControle.mesa ? Colors.orange : Colors.purple,
@@ -250,7 +384,7 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
         ? (screenWidth > 1100 ? 5 : (screenWidth > 750 ? 4 : (screenWidth > 480 ? 3 : 2)))
         : (screenWidth > 1200 ? 6 : (screenWidth > 800 ? 5 : 3));
     final double childAspectRatio = toque
-        ? (screenWidth > 750 ? 1.25 : 1.05)
+        ? (screenWidth > 750 ? 1.25 : (screenWidth > 480 ? 1.05 : 0.95))
         : (screenWidth > 800 ? 1.4 : 1.25);
 
     // Buscar mesas/comandas abertas filtradas por tipo
@@ -261,7 +395,7 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
     
     // Filtrar por busca
     final termoBusca = _buscaController.text.toLowerCase().trim();
-    List<MesaComanda> filtrados = todosItens;
+    List<MesaComanda> filtrados = _mesasUnicasPorNumero(todosItens);
     
     if (termoBusca.isNotEmpty) {
       filtrados = todosItens.where((m) {
@@ -340,7 +474,13 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
                   itemCount: filtrados.length,
                   itemBuilder: (context, index) {
                     final item = filtrados[index];
-                    return _buildQuadroMesaComanda(item, dataService);
+                    // Chave por id: quando uma mesa some/entra na lista, o
+                    // card não é reaproveitado por outra mesa (o que deixava
+                    // o quadro com estado de outro item durante o hit test).
+                    return KeyedSubtree(
+                      key: ValueKey('mesa_comanda_${item.id}'),
+                      child: _buildQuadroMesaComanda(item, dataService),
+                    );
                   },
                 ),
         ),
@@ -361,6 +501,26 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
     return n;
   }
 
+  /// Uma mesa/comanda por número no quadro.
+  ///
+  /// O mesmo número pode existir duas vezes com ids diferentes (mesa aberta no
+  /// celular e no PC, ou sobra antiga de sincronização). O quadro mostra uma só
+  /// — vale a versão alterada por último, que é a que tem os itens e os
+  /// pagamentos atuais.
+  List<MesaComanda> _mesasUnicasPorNumero(List<MesaComanda> itens) {
+    final porNumero = <String, MesaComanda>{};
+    for (final item in itens) {
+      final chave = chaveNumeroMesaComanda(item.numero);
+      // Sem número reconhecível não há como agrupar: o id separa os registros.
+      final grupo = chave.isEmpty ? 'id:${item.id}' : chave;
+      final atual = porNumero[grupo];
+      if (atual == null || item.updatedAt.isAfter(atual.updatedAt)) {
+        porNumero[grupo] = item;
+      }
+    }
+    return porNumero.values.toList();
+  }
+
   Widget _buildQuadroMesaComanda(MesaComanda item, DataService dataService) {
     final temPendentes = item.temItensPendentes;
     final temProntos = item.temItensProntos;
@@ -375,13 +535,19 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
       }
     }
     
+    // Tempo de mesa aberta: é o que faz o garçom enxergar a mesa esquecida.
+    final minutosAberta =
+        DateTime.now().difference(item.dataAbertura).inMinutes;
+    final tempoAberto = _tempoAberto(item);
+
+
     Color accentColor = _tipoSelecionado == TipoControle.mesa ? Colors.orange : Colors.purpleAccent;
     if (temPendentes) accentColor = Colors.redAccent;
     else if (temProntos) accentColor = Colors.greenAccent;
 
     return MouseRegion(
-      onEnter: (_) => setState(() => _hoveredId = item.id),
-      onExit: (_) => setState(() => _hoveredId = null),
+      onEnter: (_) => _definirHover(item.id),
+      onExit: (_) => _definirHover(null),
       cursor: SystemMouseCursors.click,
       child: AnimatedScale(
         scale: _hoveredId == item.id ? 1.05 : 1.0,
@@ -487,16 +653,28 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Row(
-                            children: [
-                              Icon(Icons.layers_outlined, color: Colors.grey[500], size: 12),
-                              const SizedBox(width: 4),
-                              Text(
-                                '${_contarItensMesa(item, dataService)} it.', 
-                                style: TextStyle(color: Colors.grey[500], fontSize: 11),
-                              ),
-                            ],
+                          Expanded(
+                            child: Row(
+                              children: [
+                                Icon(Icons.layers_outlined, color: Colors.grey[500], size: 12),
+                                const SizedBox(width: 4),
+                                Flexible(
+                                  child: Text(
+                                    '${_contarItensMesa(item, dataService)} it.',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: minutosAberta >= 60
+                                          ? Colors.orangeAccent
+                                          : Colors.grey[500],
+                                      fontSize: 11,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
+                          const SizedBox(width: 4),
                           Text(
                             NumberFormat.currency(locale: 'pt_BR', symbol: 'R\$').format(total),
                             style: TextStyle(
@@ -2622,14 +2800,10 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
                           labelStyle: TextStyle(color: Colors.white70),
                         ),
                       ),
-                      const SizedBox(height: 12),
-                      ElevatedButton(
-                        onPressed: confirmarRecebimento,
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.green,
-                          minimumSize: const Size(double.infinity, 48),
-                        ),
-                        child: const Text('Escolher Forma de Pagamento'),
+                      const SizedBox(height: 8),
+                      Text(
+                        'Toque em RECEBER no rodape para escolher a forma de pagamento.',
+                        style: TextStyle(color: Colors.white54, fontSize: 11),
                       ),
                     ] else ...[
 
@@ -2904,6 +3078,16 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
               ),
         ),
         actions: [
+          ElevatedButton.icon(
+            onPressed: confirmarRecebimento,
+            icon: const Icon(Icons.payment, size: 18),
+            label: const Text('RECEBER'),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: Colors.green,
+              foregroundColor: Colors.white,
+              minimumSize: const Size(130, 44),
+            ),
+          ),
           TextButton(
             onPressed: () => Navigator.pop(context),
                 child: const Text('Cancelar', style: TextStyle(color: Colors.grey)),
@@ -3548,14 +3732,10 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
                           labelStyle: TextStyle(color: Colors.white70),
                         ),
                       ),
-                      const SizedBox(height: 12),
-                      ElevatedButton(
-                        onPressed: confirmarRecebimento,
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.green,
-                          minimumSize: const Size(double.infinity, 48),
-                        ),
-                        child: const Text('Escolher Forma de Pagamento'),
+                      const SizedBox(height: 8),
+                      Text(
+                        'Toque em RECEBER no rodape para escolher a forma de pagamento.',
+                        style: TextStyle(color: Colors.white54, fontSize: 11),
                       ),
                     ] else ...[
 
@@ -3771,12 +3951,16 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
                 onPressed: () => Navigator.pop(context),
                 child: const Text('Cancelar', style: TextStyle(color: Colors.grey)),
               ),
-              if (quantidadesSelecionadas.isNotEmpty || quantidadePessoasCouvertSelecionada > 0)
-                ElevatedButton(
-                  onPressed: confirmarRecebimento,
-                  style: ElevatedButton.styleFrom(backgroundColor: Colors.green),
-                  child: const Text('Continuar'),
+              ElevatedButton.icon(
+                onPressed: confirmarRecebimento,
+                icon: const Icon(Icons.payment, size: 18),
+                label: const Text('RECEBER'),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: Colors.green,
+                  foregroundColor: Colors.white,
+                  minimumSize: const Size(130, 44),
                 ),
+              ),
             ],
           );
         },
@@ -4068,7 +4252,7 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'Comanda ${comandaAtualizada.numero} totalmente paga e fechada!',
+              'Comanda ${comandaAtualizada.numero} toda paga e fechada!',
             ),
             backgroundColor: Colors.green,
             duration: const Duration(seconds: 3),
@@ -4076,7 +4260,10 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
         );
         setState(() {
           _comandasExpandidas.remove(comandaAtualizada.id);
-          if (_mesaSelecionada != null &&
+          // Comanda toda paga: sai da tela dela e volta para a lista.
+          if (_mesaSelecionada?.id == comandaAtualizada.id) {
+            _mesaSelecionada = null;
+          } else if (_mesaSelecionada != null &&
               comandaAtualizada.mesaId == _mesaSelecionada!.id) {
             _mesaSelecionada = dataService.mesasComandas.firstWhere(
               (m) => m.id == _mesaSelecionada!.id,
@@ -5514,7 +5701,7 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
                               final produto = produtosFiltrados[index];
                               final isSelecionado = produtosSelecionados.containsKey(produto.id);
                               final itemSelecionado = produtosSelecionados[produto.id];
-                              final quantidade = itemSelecionado?['quantidade'] as int? ?? 1;
+                              final quantidade = itemSelecionado?['quantidade'] as num? ?? 1;
                               final categoria = itemSelecionado?['categoria'] as String? ?? 'outros';
 
                               return Card(
@@ -5551,7 +5738,8 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
                                               },
                                             ),
                                             Text(
-                                              '$quantidade',
+                                              textoQuantidadeProduto(
+                                                  produto, quantidade),
                                               style: const TextStyle(
                                                 color: Colors.white,
                                                 fontSize: 16,
@@ -5658,7 +5846,7 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
                                         )
                                       : IconButton(
                                           icon: const Icon(Icons.add_circle, color: Colors.green),
-                                          onPressed: () {
+                                          onPressed: () async {
                                             final categoriaInicial = produto.departamentoId != null && produto.departamentoId!.isNotEmpty
                                                 ? (dataService.nomeDepartamento(produto.departamentoId).isNotEmpty
                                                     ? dataService.nomeDepartamento(produto.departamentoId)
@@ -5677,9 +5865,20 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
                                                 });
                                               });
                                             } else {
+                                              // Vendido a granel: o preço é por
+                                              // kg/g/L, então a quantidade é
+                                              // digitada em vez de somar 1.
+                                              num quantidadeInicial = 1;
+                                              if (produto.vendaFracionada) {
+                                                final peso = await
+                                                    pedirQuantidadePorPeso(
+                                                        context, produto);
+                                                if (peso == null) return;
+                                                quantidadeInicial = peso;
+                                              }
                                               produtosSelecionados[produto.id] = {
                                                 'produto': produto,
-                                                'quantidade': 1,
+                                                'quantidade': quantidadeInicial,
                                                 'categoria': categoriaInicial,
                                                 'observacao': produto.observacaoPadrao,
                                                 'adicionais': <AdicionalProduto>[],
@@ -5714,7 +5913,7 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
                           ...produtosSelecionados.entries.map((entry) {
                             final item = entry.value;
                             final produto = item['produto'] as Produto;
-                            final quantidade = item['quantidade'] as int;
+                            final quantidade = item['quantidade'] as num;
                             final categoria = item['categoria'] as String? ?? 'outros'; // 'cozinha', 'bar', 'outros'
                             final List<AdicionalProduto> adicionais = (item['adicionais'] as List?)?.cast<AdicionalProduto>() ?? [];
                             final total = (produto.precoAtual + adicionais.fold(0.0, (sum, a) => sum + a.preco)) * quantidade;
@@ -5729,7 +5928,7 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
                                     children: [
                                       Expanded(
                                         child: Text(
-                                          '$quantidade x ${produto.nome}',
+                                          '${textoQuantidadeProduto(produto, quantidade)} x ${produto.nome}',
                                           style: const TextStyle(color: Colors.white, fontSize: 12),
                                         ),
                                       ),
@@ -6405,6 +6604,296 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
     );
   }
 
+  /// Há quanto tempo a mesa/comanda está aberta ("agora", "há 12min", "há 1h05").
+  String _tempoAberto(MesaComanda item) {
+    final minutos = DateTime.now().difference(item.dataAbertura).inMinutes;
+    if (minutos < 1) return 'agora';
+    if (minutos < 60) return 'há ${minutos}min';
+    final horas = minutos ~/ 60;
+    final resto = minutos % 60;
+    return resto == 0
+        ? 'há ${horas}h'
+        : 'há ${horas}h${resto.toString().padLeft(2, '0')}';
+  }
+
+  /// Abertura rápida no celular: os números livres viram botões grandes, o
+  /// nome do cliente é opcional e o resto (couvert, observação) fica em "Mais
+  /// opções". Depois de abrir, cai direto no lançamento de itens.
+  Future<void> _abrirAberturaRapida(
+    BuildContext context,
+    DataService dataService,
+  ) async {
+    final ehMesa = _tipoSelecionado == TipoControle.mesa;
+
+    // Números de mesa ainda livres (mesma regra do formulário completo).
+    final ocupados = <int>{};
+    var maiorMesa = 0;
+    for (final m in dataService.mesasComandas) {
+      if (m.tipo != TipoControle.mesa || m.status != 'Aberta') continue;
+      final n = _extrairNumero(m.numero);
+      if (n == null) continue;
+      ocupados.add(n);
+      if (n > maiorMesa) maiorMesa = n;
+    }
+    final limite = maiorMesa + 4 < 8 ? 8 : (maiorMesa + 4 > 40 ? 40 : maiorMesa + 4);
+    final livres = <int>[
+      for (var n = 1; n <= limite; n++)
+        if (!ocupados.contains(n)) n,
+    ];
+
+    // Próximo número de comanda (CMD-001, CMD-002, ...).
+    var maiorComanda = 0;
+    for (final m in dataService.mesasComandas) {
+      if (m.tipo != TipoControle.comanda) continue;
+      final n = _extrairNumero(m.numero);
+      if (n != null && n > maiorComanda) maiorComanda = n;
+    }
+    final proximaComanda = 'CMD-${(maiorComanda + 1).toString().padLeft(3, '0')}';
+
+    final numeroController = TextEditingController(
+      text: ehMesa ? (livres.isEmpty ? '1' : '${livres.first}') : proximaComanda,
+    );
+    final clienteController = TextEditingController();
+
+    final resultado = await showModalBottomSheet<Map<String, dynamic>>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF1E1E2E),
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (sheetContext, setSheetState) {
+            final escolhido = numeroController.text.trim();
+            final ocupado = escolhido.isNotEmpty &&
+                (ehMesa
+                    ? dataService.mesasComandas.any((m) =>
+                        m.tipo == TipoControle.mesa &&
+                        m.status == 'Aberta' &&
+                        numeroMesaComandaIgual(m.numero, escolhido))
+                    : dataService.mesasComandas
+                        .any((m) => numeroMesaComandaIgual(m.numero, escolhido)));
+            final valido = escolhido.isNotEmpty && !ocupado;
+            final cor = ehMesa ? Colors.orange : Colors.purple;
+
+            return Padding(
+              padding: EdgeInsets.only(
+                left: 16,
+                right: 16,
+                top: 12,
+                bottom: MediaQuery.of(sheetContext).viewInsets.bottom + 16,
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Center(
+                      child: Container(
+                        width: 44,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: Colors.white24,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: [
+                        Icon(
+                          ehMesa ? Icons.table_restaurant : Icons.receipt_long,
+                          color: cor,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            ehMesa ? 'Abrir mesa' : 'Abrir comanda',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 18,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (ehMesa && livres.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      Text(
+                        'Toque no número da mesa',
+                        style: TextStyle(
+                          color: Colors.white.withOpacity(0.6),
+                          fontSize: 12,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final n in livres.take(16))
+                            SizedBox(
+                              width: 58,
+                              height: 52,
+                              child: ElevatedButton(
+                                onPressed: () {
+                                  toqueHaptico();
+                                  setSheetState(
+                                      () => numeroController.text = '$n');
+                                },
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: escolhido == '$n'
+                                      ? cor
+                                      : const Color(0xFF2A2A3E),
+                                  foregroundColor: escolhido == '$n'
+                                      ? Colors.black
+                                      : Colors.white,
+                                  padding: EdgeInsets.zero,
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(12),
+                                  ),
+                                ),
+                                child: Text(
+                                  '$n',
+                                  style: const TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                    const SizedBox(height: 14),
+                    TextField(
+                      controller: numeroController,
+                      onChanged: (_) => setSheetState(() {}),
+                      style: const TextStyle(color: Colors.white),
+                      decoration: InputDecoration(
+                        labelText:
+                            ehMesa ? 'Número da mesa' : 'Número da comanda',
+                        labelStyle: const TextStyle(color: Colors.grey),
+                        errorText: ocupado ? 'Este número já está em uso' : null,
+                        errorStyle: const TextStyle(color: Colors.redAccent),
+                        enabledBorder: const UnderlineInputBorder(
+                          borderSide: BorderSide(color: Colors.grey),
+                        ),
+                        focusedBorder: UnderlineInputBorder(
+                          borderSide: BorderSide(color: cor),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: clienteController,
+                      textCapitalization: TextCapitalization.words,
+                      textInputAction: TextInputAction.done,
+                      style: const TextStyle(color: Colors.white),
+                      decoration: const InputDecoration(
+                        labelText: 'Cliente (opcional)',
+                        labelStyle: TextStyle(color: Colors.grey),
+                        enabledBorder: UnderlineInputBorder(
+                          borderSide: BorderSide(color: Colors.grey),
+                        ),
+                        focusedBorder: UnderlineInputBorder(
+                          borderSide: BorderSide(color: Colors.orange),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    SizedBox(
+                      height: 56,
+                      child: ElevatedButton.icon(
+                        onPressed: valido
+                            ? () => Navigator.pop(sheetContext, {
+                                  'numero': escolhido,
+                                  'cliente': clienteController.text.trim(),
+                                })
+                            : null,
+                        icon: Icon(
+                          ehMesa ? Icons.table_restaurant : Icons.receipt_long,
+                        ),
+                        label: Text(
+                          valido
+                              ? 'ABRIR ${ehMesa ? 'MESA' : 'COMANDA'} $escolhido'
+                              : 'Número já em uso',
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: cor,
+                          foregroundColor: Colors.white,
+                        ),
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: () =>
+                          Navigator.pop(sheetContext, {'mais': true}),
+                      icon: const Icon(Icons.tune, size: 18, color: Colors.white54),
+                      label: const Text(
+                        'Mais opções (couvert, observação…)',
+                        style: TextStyle(color: Colors.white54, fontSize: 13),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+
+    if (resultado == null || !mounted) return;
+
+    // "Mais opções": segue no formulário completo de sempre.
+    if (resultado['mais'] == true) {
+      if (!context.mounted) return;
+      if (ehMesa) {
+        await _abrirNovaMesa(context, dataService);
+      } else {
+        await _abrirNovaComanda(context, dataService);
+      }
+      return;
+    }
+
+    final numero = (resultado['numero'] as String? ?? '').trim();
+    final cliente = (resultado['cliente'] as String? ?? '').trim();
+    if (numero.isEmpty) return;
+
+    final authService = Provider.of<AuthService>(context, listen: false);
+    final usuarioLogado = authService.usuarioAtual?.nome ?? 'Sistema';
+
+    try {
+      final novo = MesaComanda(
+        id: uuid.v4(),
+        tipo: ehMesa ? TipoControle.mesa : TipoControle.comanda,
+        numero: numero,
+        clienteNome: cliente.isEmpty ? null : cliente,
+        itens: [],
+        status: 'Aberta',
+        usuarioCriou: usuarioLogado,
+      );
+      await dataService.addMesaComanda(novo);
+      if (!mounted) return;
+      setState(() => _mesaSelecionada = novo);
+      // Abrir a mesa e pedir são o mesmo movimento: já cai no lançamento.
+      await _adicionarItensMesa(novo, dataService);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Não foi possível abrir: $e'),
+          backgroundColor: Colors.red,
+        ),
+      );
+    }
+  }
   /// Cria uma nova comanda, vinculando-a a uma mesa física se a configuração estiver ativa
   Future<MesaComanda?> _abrirNovaComanda(BuildContext context, DataService dataService) async {
     final numeroController = TextEditingController();
@@ -7989,6 +8478,32 @@ class _CozinhaMesasFuncionarioPageState extends State<CozinhaMesasFuncionarioPag
         if (comandasVinculadas.isEmpty) {
           comandasVinculadas = null;
         }
+      }
+
+      // No CELULAR não existe a impressora térmica do caixa: a conta entra na
+      // fila de impressão e o PC do caixa imprime na impressora dele (o mesmo
+      // caminho já usado para vendas, pedidos e vias de produção).
+      if (FilaImpressaoService.ehDispositivoMovel) {
+        final enviado = await FilaImpressaoService
+            .enfileirarMesaContaParaImpressao(
+          mesa: mesaComanda,
+          comandasVinculadas: comandasVinculadas,
+          empresaId: empresa.id,
+        );
+
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                enviado
+                    ? 'Conta ${mesaComanda.numero} enviada para a impressora do caixa.'
+                    : 'Não foi possível enviar a conta para o caixa. Verifique a conexão com o servidor.',
+              ),
+              backgroundColor: enviado ? Colors.green : Colors.red,
+            ),
+          );
+        }
+        return;
       }
 
       // Imprimir PDF térmico
@@ -10131,16 +10646,93 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
   String? _filtroGrupo; // null = todos os grupos
   String? _filtroSubgrupo; // null = todos os subgrupos do grupo filtrado
 
+  /// Abrir a tela já com os milhares de produtos era o que deixava o
+  /// lançamento lento: a grade começa nos MAIS USADOS e o catálogo inteiro
+  /// fica a um toque (ou a uma busca).
+  bool _mostrarCatalogo = false;
+
+  /// Últimos produtos lançados neste terminal (1 toque repete o pedido).
+  List<String> _recentesIds = [];
+  static const _prefRecentes = 'lancamento_recentes_produtos';
+
   /// Setor padrão escolhido pelo garçom (nome do departamento). Quando definido,
   /// todos os itens lançados vão para esse setor e imprimem na impressora do
   /// departamento. null = resolver pelo departamento do próprio produto.
   String? _setorPadrao;
+
+  // Navegação por teclado na grade: as setas movem o destaque entre os
+  // produtos e o Enter lança o item destacado. Isso evita o "pulo" do foco
+  // para os botões internos de cada card (Adicionar, -, +) e deixa o
+  // lançamento muito mais rápido com teclado/leitor.
+  final _corpoFocus = FocusNode(debugLabel: 'grade_lancar_itens');
+  final _gradeScroll = ScrollController();
+  int _destaqueGrade = 0;
+  bool _modoGrade = false;
+  int _colunasGrade = 2;
+  double _linhaAlturaGrade = 184;
+  double _linhaEspacoGrade = 10;
 
   @override
   void initState() {
     super.initState();
     _destino = widget.mesa;
     _carregarSetorPadrao();
+    _carregarRecentes();
+  }
+
+  /// Lê os últimos produtos lançados. Sem histórico (primeira vez), mostra o
+  /// catálogo direto para não abrir uma tela vazia.
+  Future<void> _carregarRecentes() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final ids = prefs.getStringList(_prefRecentes) ?? <String>[];
+      if (!mounted) return;
+      setState(() {
+        _recentesIds = ids;
+        if (ids.isEmpty) _mostrarCatalogo = true;
+      });
+    } catch (e) {
+      debugPrint('>>> [Producao] ⚠️ Erro ao carregar itens recentes: $e');
+      if (mounted) setState(() => _mostrarCatalogo = true);
+    }
+  }
+
+  /// Guarda o que foi lançado agora no topo dos mais usados.
+  Future<void> _registrarRecentes() async {
+    try {
+      final novos = _produtosSelecionados.keys.toList();
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(
+        _prefRecentes,
+        <String>[...novos, ..._recentesIds.where((id) => !novos.contains(id))]
+            .take(24)
+            .toList(),
+      );
+    } catch (e) {
+      debugPrint('>>> [Producao] ⚠️ Erro ao salvar itens recentes: $e');
+    }
+  }
+
+  /// Produtos recentes que ainda existem no cadastro, na ordem de uso.
+  List<Produto> get _produtosRecentes {
+    final porId = {for (final p in widget.dataService.produtos) p.id: p};
+    return _recentesIds
+        .map((id) => porId[id])
+        .whereType<Produto>()
+        .toList();
+  }
+
+  /// Busca/filtro ativo: aí vale o catálogo filtrado, não a lista de recentes.
+  bool get _filtrando => _termo.trim().isNotEmpty ||
+      _filtroGrupo != null ||
+      _filtroSubgrupo != null ||
+      _filtroDepartamento != null;
+
+  /// O que a grade mostra: recentes por padrão, catálogo quando pedido.
+  List<Produto> get _produtosNaGrade {
+    if (_filtrando || _mostrarCatalogo) return _produtosFiltrados;
+    final recentes = _produtosRecentes;
+    return recentes.isEmpty ? _produtosFiltrados : recentes;
   }
 
   /// Carrega o setor padrão salvo (SharedPreferences — por terminal), para o
@@ -10175,6 +10767,8 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
   void dispose() {
     _buscaController.dispose();
     _buscaFocus.dispose();
+    _corpoFocus.dispose();
+    _gradeScroll.dispose();
     super.dispose();
   }
 
@@ -10189,12 +10783,29 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
     ].where((c) => c.trim().isNotEmpty).toList();
   }
 
+  /// Compara um código do produto com o termo digitado tolerando zeros à
+  /// esquerda e o prefixo "COD-" ("2", "002" e "COD-2" são o mesmo código).
+  ///
+  /// Importante: só ignora zeros à esquerda quando o código é TOTALMENTE
+  /// numérico. Antes, qualquer letra era descartada e "P-TESTE-1" e "TEST001"
+  /// também "batiam" com o código "1" — por isso três produtos apareciam como
+  /// se tivessem o mesmo código.
+  bool _codigoIgual(String codigoProduto, String termo) {
+    final cod = codigoProduto.trim().toLowerCase();
+    final alvo = termo.trim().toLowerCase();
+    if (cod.isEmpty || alvo.isEmpty) return false;
+    if (cod == alvo || cod == 'cod-$alvo' || 'cod-$cod' == alvo) return true;
+
+    final soDigitos = RegExp(r'^\d+$');
+    if (!soDigitos.hasMatch(cod) || !soDigitos.hasMatch(alvo)) return false;
+    return (int.tryParse(cod)?.toString() ?? cod) ==
+        (int.tryParse(alvo)?.toString() ?? alvo);
+  }
+
   bool _produtoTemCodigo(Produto produto, String termo) {
     final alvo = termo.trim().toLowerCase();
     if (alvo.isEmpty) return false;
-    return _codigosDoProduto(produto).any(
-      (c) => c.trim().toLowerCase() == alvo,
-    );
+    return _codigosDoProduto(produto).any((c) => _codigoIgual(c, alvo));
   }
 
   /// Lança direto pelo código digitado/lido pelo leitor (Enter do scanner).
@@ -10211,9 +10822,16 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
         .toList();
     if (porCodigo.length == 1) {
       escolhido = porCodigo.first;
-    } else if (porCodigo.isEmpty) {
+    }
+    // Enter sempre lança o primeiro resultado da busca (mesmo com vários
+    // itens listados): digitar "coca" + Enter já adiciona, sem precisar
+    // mirar o mouse no card. O item adicionado aparece no aviso abaixo.
+    if (escolhido == null) {
       final filtrados = _produtosFiltrados;
-      if (filtrados.length == 1) escolhido = filtrados.first;
+      if (filtrados.isNotEmpty) {
+        final indice = _destaqueGrade.clamp(0, filtrados.length - 1);
+        escolhido = filtrados[indice];
+      }
     }
 
     if (escolhido == null) {
@@ -10227,13 +10845,25 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
     }
 
     final antes =
-        _produtosSelecionados[escolhido.id]?['quantidade'] as int? ?? 0;
+        (_produtosSelecionados[escolhido.id]?['quantidade'] as num?) ?? 0;
+    if (escolhido.vendaFracionada) {
+      _buscaController.clear();
+      setState(() {
+        _termo = '';
+        _destaqueGrade = 0;
+      });
+      _escolherPeso(escolhido);
+      return;
+    }
     _adicionarProduto(escolhido);
     final depois =
-        _produtosSelecionados[escolhido.id]?['quantidade'] as int? ?? 0;
+        (_produtosSelecionados[escolhido.id]?['quantidade'] as num?) ?? 0;
 
     _buscaController.clear();
-    setState(() => _termo = '');
+    setState(() {
+      _termo = '';
+      _destaqueGrade = 0;
+    });
     _buscaFocus.requestFocus();
 
     if (depois > antes) {
@@ -10251,6 +10881,161 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
         duration: const Duration(seconds: 2),
       ),
     );
+  }
+
+  /// Coloca o foco na grade (modo teclado) sem perder a busca digitada.
+  void _entrarNaGrade() {
+    if (!_modoGrade) setState(() => _modoGrade = true);
+    if (!_corpoFocus.hasFocus) _corpoFocus.requestFocus();
+  }
+
+  /// Move o destaque da grade por teclado (setas).
+  void _moverDestaque(int delta) {
+    final total = _produtosNaGrade.length;
+    if (total == 0) return;
+    setState(() {
+      _destaqueGrade = (_destaqueGrade + delta).clamp(0, total - 1);
+    });
+    _rolarParaDestaque();
+  }
+
+  /// Mantém o item destacado visível mesmo quando a grade está rolada.
+  void _rolarParaDestaque() {
+    if (!_gradeScroll.hasClients) return;
+    final linha = _destaqueGrade ~/ _colunasGrade;
+    final passo = _linhaAlturaGrade + _linhaEspacoGrade;
+    final topo = linha * passo;
+    final base = topo + _linhaAlturaGrade;
+    final pos = _gradeScroll.position;
+    final atual = pos.pixels;
+    final altura = pos.viewportDimension;
+
+    double? destino;
+    if (topo < atual) {
+      destino = topo;
+    } else if (base > atual + altura) {
+      destino = base - altura;
+    }
+    if (destino == null) return;
+    _gradeScroll.animateTo(
+      destino.clamp(pos.minScrollExtent, pos.maxScrollExtent),
+      duration: const Duration(milliseconds: 140),
+      curve: Curves.easeOut,
+    );
+  }
+
+  /// Lança o produto que está destacado pelo teclado.
+  void _adicionarDestaque() {
+    final produtos = _produtosNaGrade;
+    if (produtos.isEmpty) return;
+    final indice = _destaqueGrade.clamp(0, produtos.length - 1);
+    final produto = produtos[indice];
+    if (produto.vendaFracionada) {
+      _escolherPeso(produto);
+    } else {
+      _adicionarProduto(produto);
+    }
+  }
+
+  /// Atalhos de teclado da grade de produtos.
+  ///
+  /// Enquanto a busca está focada, as setas para os lados continuam movendo o
+  /// cursor do texto; para baixo/cima já entram na grade. Com a grade focada,
+  /// todas as setas navegam, Enter adiciona e Esc volta para a busca.
+  KeyEventResult _onCorpoKey(FocusNode node, KeyEvent event) {
+    if (event is KeyUpEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    final buscaFocada = _buscaFocus.hasFocus;
+    final produtos = _produtosNaGrade;
+
+    // Esquerda/direita com o cursor no campo de busca não podem roubar o
+    // movimento do texto.
+    if (buscaFocada &&
+        (key == LogicalKeyboardKey.arrowLeft ||
+            key == LogicalKeyboardKey.arrowRight)) {
+      return KeyEventResult.ignored;
+    }
+
+    if (key == LogicalKeyboardKey.arrowRight) {
+      _entrarNaGrade();
+      _moverDestaque(1);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowLeft) {
+      _entrarNaGrade();
+      _moverDestaque(-1);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowDown) {
+      final entrandoNaGrade = buscaFocada;
+      _entrarNaGrade();
+      if (entrandoNaGrade) {
+        _rolarParaDestaque();
+      } else {
+        _moverDestaque(_colunasGrade);
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowUp) {
+      final entrandoNaGrade = buscaFocada;
+      _entrarNaGrade();
+      if (entrandoNaGrade) {
+        _rolarParaDestaque();
+      } else {
+        _moverDestaque(-_colunasGrade);
+      }
+      return KeyEventResult.handled;
+    }
+
+    // Daqui para baixo só age quando a grade está focada (o Enter na busca é
+    // tratado pelo onSubmitted do campo).
+    if (buscaFocada) return KeyEventResult.ignored;
+
+    if (key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter ||
+        key == LogicalKeyboardKey.space ||
+        key == LogicalKeyboardKey.equal ||
+        key == LogicalKeyboardKey.numpadAdd) {
+      _adicionarDestaque();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.minus ||
+        key == LogicalKeyboardKey.numpadSubtract) {
+      if (produtos.isNotEmpty) {
+        final indice = _destaqueGrade.clamp(0, produtos.length - 1);
+        _removerProduto(produtos[indice].id);
+      }
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.escape) {
+      _modoGrade = false;
+      _buscaFocus.requestFocus();
+      return KeyEventResult.handled;
+    }
+
+    // Começou a digitar com a grade focada: manda o caractere para a busca,
+    // sem precisar clicar no campo antes.
+    final caractere = event.character;
+    if (!buscaFocada && caractere != null && caractere.isNotEmpty) {
+      final modificador = HardwareKeyboard.instance.isControlPressed ||
+          HardwareKeyboard.instance.isAltPressed ||
+          HardwareKeyboard.instance.isMetaPressed;
+      final codigo = caractere.codeUnitAt(0);
+      if (!modificador && codigo >= 32 && codigo != 127) {
+        _buscaController.text = _buscaController.text + caractere;
+        _buscaController.selection = TextSelection.collapsed(
+          offset: _buscaController.text.length,
+        );
+        setState(() {
+          _termo = _buscaController.text;
+          _destaqueGrade = 0;
+          _modoGrade = false;
+        });
+        _buscaFocus.requestFocus();
+        return KeyEventResult.handled;
+      }
+    }
+    return KeyEventResult.ignored;
   }
 
   /// Grupos únicos dos produtos, ordenados por nome.
@@ -10286,13 +11071,7 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
     var lista = widget.dataService.produtos;
     final termo = _termo.toLowerCase().trim();
     if (termo.isNotEmpty) {
-      lista = lista.where((p) {
-        if (p.nome.toLowerCase().contains(termo)) return true;
-        if (p.grupo.toLowerCase().contains(termo)) return true;
-        if (p.subgrupo.toLowerCase().contains(termo)) return true;
-        return _codigosDoProduto(p)
-            .any((c) => c.trim().toLowerCase().contains(termo));
-      }).toList();
+      lista = _produtosPorRelevancia(_termo);
     } else {
       if (_filtroGrupo != null) {
         lista = lista.where((p) => p.grupo.trim() == _filtroGrupo).toList();
@@ -10313,6 +11092,85 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
     return lista;
   }
 
+  /// Códigos do produto que batem EXATAMENTE com o termo digitado, aceitando
+  /// zeros à esquerda e o prefixo "COD-" ("2", "002" e "COD-2" são o mesmo).
+  bool _produtoEmDestaque(Produto produto) {
+    final termo = _termo.trim().toLowerCase();
+    if (termo.isEmpty) return false;
+    if (produto.nome.toLowerCase().trim() == termo) return true;
+    return _produtoTemCodigo(produto, termo);
+  }
+
+  /// Busca do lançamento (mesa/comanda) com a MESMA ordem de prioridade do
+  /// PDV: código exato primeiro, depois prefixo de código, nome que começa
+  /// com o termo e, por último, qualquer nome/grupo/código que contenha o
+  /// termo. Antes, digitar "2" trazia qualquer produto com "2" no meio do
+  /// código, sem o item certo no topo.
+  List<Produto> _produtosPorRelevancia(String termoDigitado) {
+    final alvo = termoDigitado.trim().toLowerCase();
+    if (alvo.isEmpty) return const [];
+    final ehNumero = RegExp(r'^[0-9]+$').hasMatch(alvo);
+    if (!ehNumero && alvo.length < 2) return const [];
+
+    final numeros = termoDigitado.replaceAll(RegExp(r'[^0-9]'), '');
+    final numerosSemZeros = numeros.isEmpty
+        ? ''
+        : int.tryParse(numeros)?.toString() ?? numeros;
+
+    final exatos = <Produto>[];
+    final codigoPrefixo = <Produto>[];
+    final nomePrefixo = <Produto>[];
+    final contem = <Produto>[];
+
+    for (final p in widget.dataService.produtos) {
+      final codigos = _codigosDoProduto(p)
+          .map((c) => c.trim().toLowerCase())
+          .where((c) => c.isNotEmpty)
+          .toList();
+      final nome = p.nome.toLowerCase().trim();
+      final descricao = (p.descricao ?? '').toLowerCase().trim();
+
+      // 1) Código exato (aceita zeros à esquerda e "COD-"). A regra dos zeros
+      // só vale para códigos puramente numéricos: descartar as letras fazia
+      // "P-TESTE-1" e "TEST001" parecerem o código "1".
+      final soDigitos = RegExp(r'^\d+$');
+      final codigoExato =
+          codigos.any((c) => c == alvo || c == 'cod-$alvo') ||
+          (numerosSemZeros.isNotEmpty &&
+              codigos.any((c) {
+                if (!soDigitos.hasMatch(c)) return false;
+                final n = int.tryParse(c)?.toString() ?? c;
+                return n == numerosSemZeros;
+              }));
+      if (codigoExato || nome == alvo || descricao == alvo) {
+        exatos.add(p);
+        continue;
+      }
+
+      // 2) Código/código de barras que COMEÇA com o termo.
+      if (codigos.any((c) => c.startsWith(alvo) || c.startsWith('cod-$alvo'))) {
+        codigoPrefixo.add(p);
+        continue;
+      }
+
+      // 3) Nome que começa com o termo.
+      if (nome.startsWith(alvo)) {
+        nomePrefixo.add(p);
+        continue;
+      }
+
+      // 4) Resto: nome, grupo, subgrupo ou código contendo o termo.
+      if (nome.contains(alvo) ||
+          p.grupo.toLowerCase().contains(alvo) ||
+          p.subgrupo.toLowerCase().contains(alvo) ||
+          (alvo.length >= 2 && codigos.any((c) => c.contains(alvo)))) {
+        contem.add(p);
+      }
+    }
+
+    return [...exatos, ...codigoPrefixo, ...nomePrefixo, ...contem];
+  }
+
   String _categoriaInicial(Produto produto) {
     // Setor padrão escolhido pelo garçom tem prioridade: tudo lançado vai
     // para esse setor (e imprime na impressora do departamento).
@@ -10328,7 +11186,75 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
     return 'outros';
   }
 
-  void _adicionarProduto(Produto produto) {
+  /// Toque longo no produto: escolhe a quantidade de uma vez (4 cervejas =
+  /// 2 toques, em vez de 4 toques no "+").
+  Future<void> _escolherQuantidade(Produto produto) async {
+    // Vendido por peso/volume: a quantidade é digitada, não escolhida em 1..10.
+    if (produto.vendaFracionada) {
+      await _escolherPeso(produto);
+      return;
+    }
+    if (produto.temAdicionais) {
+      _adicionarProduto(produto);
+      return;
+    }
+    final escolhida = await showDialog<int>(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E2E),
+        title: Text(
+          'Quantos?\n${produto.nome}',
+          style: const TextStyle(color: Colors.white, fontSize: 15),
+        ),
+        content: Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            for (var n = 1; n <= 10; n++)
+              SizedBox(
+                width: 58,
+                height: 52,
+                child: ElevatedButton(
+                  onPressed: () => Navigator.pop(context, n),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF2A2A3E),
+                    foregroundColor: Colors.white,
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12)),
+                  ),
+                  child: Text('$n',
+                      style: const TextStyle(
+                          fontSize: 18, fontWeight: FontWeight.bold)),
+                ),
+              ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancelar', style: TextStyle(color: Colors.grey)),
+          ),
+        ],
+      ),
+    );
+    if (escolhida != null) _adicionarProduto(produto, quantidade: escolhida);
+  }
+
+  /// Pede o peso/volume do item vendido a granel (kg, g, L...) e lança na
+  /// comanda com a quantidade digitada.
+  Future<void> _escolherPeso(Produto produto) async {
+    final escolhido = await pedirQuantidadePorPeso(context, produto);
+    if (escolhido != null && escolhido > 0) {
+      _adicionarProduto(produto, quantidade: escolhido);
+    }
+  }
+
+  /// Quantidade como texto: "2" para item inteiro e "0,534 kg" para o que é
+  /// vendido por peso/volume.
+  String _textoQuantidade(Produto produto, num qtd) =>
+      textoQuantidadeProduto(produto, qtd);
+
+  void _adicionarProduto(Produto produto, {num quantidade = 1}) {
     // Fora da janela de disponibilidade temporária: continua visível, mas não
     // pode entrar na comanda agora.
     if (!produto.disponivelAgora) {
@@ -10382,11 +11308,12 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
     setState(() {
       final existente = _produtosSelecionados[produto.id];
       if (existente != null) {
-        existente['quantidade'] = (existente['quantidade'] as int) + 1;
+        existente['quantidade'] =
+            (existente['quantidade'] as num) + quantidade;
       } else {
         _produtosSelecionados[produto.id] = {
           'produto': produto,
-          'quantidade': 1,
+          'quantidade': quantidade,
           'categoria': _categoriaInicial(produto),
           'observacao': produto.observacaoPadrao,
           'adicionais': <AdicionalProduto>[],
@@ -10399,7 +11326,7 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
     setState(() {
       final existente = _produtosSelecionados[produtoId];
       if (existente == null) return;
-      final qtd = existente['quantidade'] as int;
+      final qtd = existente['quantidade'] as num;
       if (qtd > 1) {
         existente['quantidade'] = qtd - 1;
       } else {
@@ -10520,14 +11447,21 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
     }).toList();
   }
 
-  int get _totalItens => _produtosSelecionados.values
-      .fold(0, (soma, item) => soma + (item['quantidade'] as int));
+  /// Quantos itens estão no carrinho: item inteiro soma a própria quantidade e
+  /// item pesado conta como 1 linha (0,534 kg não é "0 itens").
+  int get _totalItens => _produtosSelecionados.values.fold<int>(
+        0,
+        (soma, item) {
+          final qtd = (item['quantidade'] as num).toDouble();
+          return soma + (qtd == qtd.roundToDouble() ? qtd.toInt() : 1);
+        },
+      );
 
   double get _totalValor {
     double total = 0;
     _produtosSelecionados.values.forEach((item) {
       final produto = item['produto'] as Produto;
-      final qtd = (item['quantidade'] as int).toDouble();
+      final qtd = (item['quantidade'] as num).toDouble();
       final adicionais = (item['adicionais'] as List?)?.cast<AdicionalProduto>() ?? [];
       final totalAdicionais = adicionais.fold(0.0, (sum, a) => sum + a.preco);
       total += (produto.precoAtual + totalAdicionais) * qtd;
@@ -10536,6 +11470,7 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
   }
 
   void _confirmar() {
+    _registrarRecentes();
     final destinoFinal = _destinoComanda && _comandaEscolhida != null
         ? _comandaEscolhida!
         : _destino;
@@ -10550,8 +11485,21 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
     final screenWidth = MediaQuery.of(context).size.width;
     final int crossAxisCount =
         screenWidth > 1100 ? 5 : (screenWidth > 750 ? 4 : (screenWidth > 480 ? 3 : 2));
-    final produtos = _produtosFiltrados;
+    final double mainAxisExtent = screenWidth > 750
+        ? 184
+        : (screenWidth > 480 ? 180 : 176);
+    final produtos = _produtosNaGrade;
     final ehComanda = widget.mesa.tipo == TipoControle.comanda;
+
+    // Mantém os dados usados pelos atalhos de teclado coerentes com o layout
+    // atual (colunas e altura de cada linha) e o destaque dentro da lista.
+    _colunasGrade = crossAxisCount;
+    _linhaAlturaGrade = mainAxisExtent;
+    if (produtos.isEmpty) {
+      _destaqueGrade = 0;
+    } else if (_destaqueGrade >= produtos.length) {
+      _destaqueGrade = produtos.length - 1;
+    }
 
     return Scaffold(
       backgroundColor: const Color(0xFF0F0F1E),
@@ -10570,7 +11518,13 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
           ],
         ),
       ),
-      body: Column(
+      body: Focus(
+        focusNode: _corpoFocus,
+        onKeyEvent: _onCorpoKey,
+        onFocusChange: (temFoco) {
+          if (!temFoco && _modoGrade) setState(() => _modoGrade = false);
+        },
+        child: Column(
         children: [
           // Seletor de destino (mesa ou comanda vinculada)
           if (widget.comandasVinculadas.isNotEmpty && !ehComanda) ...[
@@ -10705,9 +11659,13 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
             child: TextField(
               controller: _buscaController,
               focusNode: _buscaFocus,
+              autofocus: screenWidth > 750,
               textInputAction: TextInputAction.search,
               onSubmitted: _lancarPorCodigo,
-              onChanged: (value) => setState(() => _termo = value),
+              onChanged: (value) => setState(() {
+                _termo = value;
+                _destaqueGrade = 0;
+              }),
               style: const TextStyle(color: Colors.white, fontSize: 16),
               decoration: InputDecoration(
                 hintText: 'Nome ou código (Enter lança o item)',
@@ -10743,48 +11701,136 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 16),
               children: [
-                _filtroChip(label: 'Todos', ativo: _filtroDepartamento == null, onTap: () => setState(() => _filtroDepartamento = null)),
+                _filtroChip(label: 'Todos', ativo: _filtroDepartamento == null, onTap: () => setState(() {
+                      _filtroDepartamento = null;
+                      _destaqueGrade = 0;
+                    })),
                 ..._departamentosUnicos().map((dep) => Padding(
                       padding: const EdgeInsets.only(left: 8),
                       child: _filtroChip(
                         label: dep.nome,
                         ativo: _filtroDepartamento == dep.nome,
-                        onTap: () => setState(() => _filtroDepartamento = dep.nome),
+                        onTap: () => setState(() {
+                          _filtroDepartamento = dep.nome;
+                          _destaqueGrade = 0;
+                        }),
                       ),
                     )),
               ],
             ),
           ),
           const SizedBox(height: 4),
-          // Filtros por Grupo e Subgrupo (uma linha só)
+          // Filtros por Grupo e Subgrupo: botões grandes que abrem a lista em
+          // chips (com busca e quantidade de produtos) — sem dropdown estreito.
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 0),
             child: Row(
               children: [
                 Expanded(
-                  child: _filtroDropdown(
-                    value: _filtroGrupo,
-                    hint: 'Grupo',
-                    opcoes: _grupos,
-                    onChanged: (v) => setState(() {
-                      _filtroGrupo = v;
-                      _filtroSubgrupo = null;
-                    }),
+                  child: _seletorBotao(
+                    rotulo: 'GRUPO',
+                    valor: _filtroGrupo ?? 'Todos',
+                    ativo: _filtroGrupo != null,
+                    icone: Icons.category_outlined,
+                    contagem: _filtroGrupo == null
+                        ? widget.dataService.produtos.length
+                        : (_contagemPorGrupo[_filtroGrupo] ?? 0),
+                    onTap: _abrirSeletorGrupo,
+                    onLimpar: _filtroGrupo == null
+                        ? null
+                        : () => setState(() {
+                              _filtroGrupo = null;
+                              _filtroSubgrupo = null;
+                              _destaqueGrade = 0;
+                            }),
                   ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
-                  child: _filtroDropdown(
-                    value: _filtroSubgrupo,
-                    hint: 'Subgrupo',
-                    opcoes: _subgruposDisponiveis,
-                    onChanged: (v) => setState(() => _filtroSubgrupo = v),
+                  child: _seletorBotao(
+                    rotulo: 'SUBGRUPO',
+                    valor: _filtroSubgrupo ?? 'Todos',
+                    ativo: _filtroSubgrupo != null,
+                    icone: Icons.subdirectory_arrow_right,
+                    contagem: _filtroSubgrupo == null
+                        ? _subgruposDisponiveis.length
+                        : (_contagemPorSubgrupo[_filtroSubgrupo] ?? 0),
+                    onTap: _abrirSeletorSubgrupo,
+                    onLimpar: _filtroSubgrupo == null
+                        ? null
+                        : () => setState(() {
+                              _filtroSubgrupo = null;
+                              _destaqueGrade = 0;
+                            }),
                   ),
                 ),
               ],
             ),
           ),
           const SizedBox(height: 4),
+          // Cabeçalho da grade: por padrão só os MAIS USADOS; o catálogo
+          // inteiro fica a um toque (ou a uma busca/filtro).
+          if (_termo.trim().isEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 8, 0),
+              child: Row(
+                children: [
+                  Icon(
+                    _mostrarCatalogo ? Icons.inventory_2_outlined : Icons.bolt,
+                    size: 16,
+                    color: Colors.orangeAccent,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      _mostrarCatalogo
+                          ? 'CATÁLOGO (${_produtosFiltrados.length})'
+                          : 'MAIS USADOS',
+                      style: TextStyle(
+                        color: Colors.white.withOpacity(0.6),
+                        fontSize: 10,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 1,
+                      ),
+                    ),
+                  ),
+                  if (_recentesIds.isNotEmpty)
+                    TextButton.icon(
+                      onPressed: () =>
+                          setState(() => _mostrarCatalogo = !_mostrarCatalogo),
+                      icon: Icon(
+                        _mostrarCatalogo ? Icons.bolt : Icons.search,
+                        size: 16,
+                      ),
+                      label: Text(
+                        _mostrarCatalogo ? 'Mais usados' : 'Ver todos',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          // Dica de teclado: deixa claro como navegar sem o mouse.
+          if (produtos.isNotEmpty && screenWidth > 620)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+              child: Row(
+                children: [
+                  Icon(Icons.keyboard_outlined,
+                      size: 14, color: Colors.white.withOpacity(0.35)),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      'Setas navegam · Enter adiciona · +/− quantidade · Esc volta à busca',
+                      style: TextStyle(
+                        color: Colors.white.withOpacity(0.35),
+                        fontSize: 10,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
           // Grade de produtos (sempre visível)
           Expanded(
             child: produtos.isEmpty
@@ -10793,25 +11839,29 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
                         style: TextStyle(color: Colors.grey.withOpacity(0.7), fontSize: 16)),
                   )
                 : GridView.builder(
+                    controller: _gradeScroll,
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
                     gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                       crossAxisCount: crossAxisCount,
                       // Altura fixa: a barra de quantidade/ações SEMPRE cabe,
                       // sem cortar o botão de "+" no rodapé do card.
-                      mainAxisExtent: screenWidth > 750
-                          ? 184
-                          : (screenWidth > 480 ? 180 : 176),
+                      mainAxisExtent: mainAxisExtent,
                       crossAxisSpacing: 10,
                       mainAxisSpacing: 10,
                     ),
                     itemCount: produtos.length,
                     itemBuilder: (context, index) {
                       final produto = produtos[index];
-                      return _buildProdutoTile(produto);
+                      return _buildProdutoTile(
+                        produto,
+                        destaqueTeclado:
+                            _modoGrade && index == _destaqueGrade,
+                      );
                     },
                   ),
           ),
         ],
+        ),
       ),
       bottomNavigationBar: SafeArea(
         child: Container(
@@ -10952,7 +12002,7 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
                       itemBuilder: (context, index) {
                         final item = itens[index];
                         final produto = item['produto'] as Produto;
-                        final qtd = item['quantidade'] as int;
+                        final qtd = (item['quantidade'] as num).toDouble();
                         final adicionais = (item['adicionais'] as List?)
                                 ?.cast<AdicionalProduto>() ??
                             [];
@@ -10982,7 +12032,7 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                '$qtd x ${moeda.format(produto.precoAtual + totalAdicionais)}'
+                                '${_textoQuantidade(produto, qtd)} x ${moeda.format(produto.precoAtual + totalAdicionais)}'
                                 ' = ${moeda.format(subtotal)}',
                                 style: const TextStyle(
                                   color: Colors.greenAccent,
@@ -11244,76 +12294,380 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
     );
   }
 
-  /// Grade de GRUPOS (primeiro nível da navegação por grupos/subgrupos).
-  /// Dropdown de filtro por Grupo/Subgrupo (estilo escuro, alvo de toque grande).
-  Widget _filtroDropdown({
-    required String? value,
-    required String hint,
-    required List<String> opcoes,
-    required ValueChanged<String?> onChanged,
+  /// Quantos produtos cada grupo tem (mostrado no seletor para o usuário
+  /// achar o grupo certo sem precisar abrir um por um).
+  Map<String, int> get _contagemPorGrupo {
+    final mapa = <String, int>{};
+    for (final p in widget.dataService.produtos) {
+      final g = p.grupo.trim();
+      if (g.isEmpty || g == 'Sem Grupo') continue;
+      mapa[g] = (mapa[g] ?? 0) + 1;
+    }
+    return mapa;
+  }
+
+  /// Mesma contagem, mas só dos produtos do grupo filtrado (o subgrupo só
+  /// existe dentro de um grupo).
+  Map<String, int> get _contagemPorSubgrupo {
+    final mapa = <String, int>{};
+    for (final p in widget.dataService.produtos) {
+      if (_filtroGrupo != null && p.grupo.trim() != _filtroGrupo) continue;
+      final s = p.subgrupo.trim();
+      if (s.isEmpty) continue;
+      mapa[s] = (mapa[s] ?? 0) + 1;
+    }
+    return mapa;
+  }
+
+  /// Botão grande de filtro (Grupo/Subgrupo). Tocar abre a lista em chips
+  /// grandes com busca, em vez do dropdown estreito.
+  Widget _seletorBotao({
+    required String rotulo,
+    required String valor,
+    required bool ativo,
+    required IconData icone,
+    required int contagem,
+    required VoidCallback onTap,
+    VoidCallback? onLimpar,
   }) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10),
-      decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.05),
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: value != null ? Colors.orange : Colors.white12, width: value != null ? 1.5 : 1),
-      ),
-      child: DropdownButtonHideUnderline(
-        child: DropdownButton<String>(
-          value: value,
-          isExpanded: true,
-          hint: Text(
-            hint,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(color: Colors.white.withOpacity(0.5), fontSize: 13),
-          ),
-          dropdownColor: const Color(0xFF2A2D3E),
-          style: const TextStyle(color: Colors.white, fontSize: 13),
-          icon: const Icon(Icons.arrow_drop_down, color: Colors.white54, size: 20),
-          onChanged: opcoes.isEmpty
-              ? null
-              : (v) {
-                  // Opção "Todos" ('' ) limpa o filtro; senão, filtra
-                  onChanged(v == '' ? null : v);
-                },
-          items: [
-            DropdownMenuItem<String>(
-              value: '',
-              child: Text('Todos — $hint', style: const TextStyle(color: Colors.white70)),
+        child: Container(
+          height: 54,
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          decoration: BoxDecoration(
+            color: ativo
+                ? Colors.orange.withOpacity(0.18)
+                : Colors.white.withOpacity(0.05),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: ativo ? Colors.orange : Colors.white12,
+              width: ativo ? 1.5 : 1,
             ),
-            ...opcoes.map((opcao) => DropdownMenuItem<String>(
-                  value: opcao,
-                  child: Text(opcao, maxLines: 1, overflow: TextOverflow.ellipsis),
-                )),
+          ),
+          child: Row(
+            children: [
+              Icon(icone,
+                  size: 18, color: ativo ? Colors.orangeAccent : Colors.white54),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      rotulo,
+                      style: TextStyle(
+                        color: Colors.white.withOpacity(0.5),
+                        fontSize: 9,
+                        fontWeight: FontWeight.bold,
+                        letterSpacing: 1,
+                      ),
+                    ),
+                    Text(
+                      '$valor ($contagem)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: ativo ? Colors.white : Colors.white70,
+                        fontSize: 13,
+                        fontWeight: ativo ? FontWeight.bold : FontWeight.normal,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (onLimpar != null)
+                InkWell(
+                  onTap: onLimpar,
+                  borderRadius: BorderRadius.circular(20),
+                  child: const Padding(
+                    padding: EdgeInsets.all(6),
+                    child: Icon(Icons.close, size: 16, color: Colors.white54),
+                  ),
+                )
+              else
+                const Icon(Icons.expand_more, size: 20, color: Colors.white54),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _abrirSeletorGrupo() async {
+    final escolha = await _mostrarSeletorOpcoes(
+      titulo: 'Escolha o grupo',
+      opcoes: _grupos,
+      contagem: _contagemPorGrupo,
+      selecionado: _filtroGrupo,
+      rotuloTodos: 'Todos os grupos',
+    );
+    if (escolha == null || !mounted) return;
+    setState(() {
+      _filtroGrupo = escolha.isEmpty ? null : escolha;
+      _filtroSubgrupo = null;
+      _destaqueGrade = 0;
+    });
+  }
+
+  Future<void> _abrirSeletorSubgrupo() async {
+    final escolha = await _mostrarSeletorOpcoes(
+      titulo: _filtroGrupo == null
+          ? 'Escolha o subgrupo'
+          : 'Subgrupos de $_filtroGrupo',
+      opcoes: _subgruposDisponiveis,
+      contagem: _contagemPorSubgrupo,
+      selecionado: _filtroSubgrupo,
+      rotuloTodos: _filtroGrupo == null
+          ? 'Todos os subgrupos'
+          : 'Todos os subgrupos de $_filtroGrupo',
+    );
+    if (escolha == null || !mounted) return;
+    setState(() {
+      _filtroSubgrupo = escolha.isEmpty ? null : escolha;
+      _destaqueGrade = 0;
+    });
+  }
+
+  /// Lista de opções em chips grandes com busca. Devolve '' para "todos" e
+  /// null quando a lista é fechada sem escolher.
+  Future<String?> _mostrarSeletorOpcoes({
+    required String titulo,
+    required List<String> opcoes,
+    required Map<String, int> contagem,
+    required String? selecionado,
+    required String rotuloTodos,
+  }) {
+    final busca = TextEditingController();
+    return showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (context, setSheet) {
+            final termo = busca.text.trim().toLowerCase();
+            final visiveis = termo.isEmpty
+                ? opcoes
+                : opcoes.where((o) => o.toLowerCase().contains(termo)).toList();
+            final totalTodos = visiveis.fold<int>(
+                0, (soma, o) => soma + (contagem[o] ?? 0));
+
+            return Container(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.of(context).size.height * 0.82,
+              ),
+              decoration: const BoxDecoration(
+                color: Color(0xFF1E1E2E),
+                borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const SizedBox(height: 8),
+                  Container(
+                    width: 44,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: Colors.white24,
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 10, 8, 0),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            titulo,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 16,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close, color: Colors.white54),
+                          onPressed: () => Navigator.pop(sheetContext),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                    child: TextField(
+                      controller: busca,
+                      onChanged: (_) => setSheet(() {}),
+                      style: const TextStyle(color: Colors.white, fontSize: 15),
+                      decoration: InputDecoration(
+                        hintText: 'Buscar...',
+                        hintStyle:
+                            const TextStyle(color: Colors.grey, fontSize: 13),
+                        prefixIcon: const Icon(Icons.search,
+                            color: Colors.orange, size: 20),
+                        filled: true,
+                        fillColor: const Color(0xFF2A2A3E),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          borderSide: BorderSide.none,
+                        ),
+                        contentPadding:
+                            const EdgeInsets.symmetric(vertical: 10),
+                      ),
+                    ),
+                  ),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _opcaoSeletor(
+                            label: rotuloTodos,
+                            contagem: totalTodos,
+                            ativo: selecionado == null,
+                            onTap: () => Navigator.pop(sheetContext, ''),
+                          ),
+                          const SizedBox(height: 10),
+                          if (visiveis.isEmpty)
+                            Padding(
+                              padding: const EdgeInsets.all(12),
+                              child: Text(
+                                'Nada encontrado com esse nome.',
+                                style: TextStyle(
+                                    color: Colors.grey.withOpacity(0.8)),
+                              ),
+                            )
+                          else
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: visiveis
+                                  .map((opcao) => _opcaoSeletor(
+                                        label: opcao,
+                                        contagem: contagem[opcao] ?? 0,
+                                        ativo: opcao == selecionado,
+                                        onTap: () =>
+                                            Navigator.pop(sheetContext, opcao),
+                                      ))
+                                  .toList(),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    ).then((valor) {
+      // O campo da lista só sai da tela no fim da animação de fechamento.
+      Future.delayed(const Duration(milliseconds: 400), busca.dispose);
+      return valor;
+    });
+  }
+
+  Widget _opcaoSeletor({
+    required String label,
+    required int contagem,
+    required bool ativo,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 46),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        decoration: BoxDecoration(
+          color: ativo
+              ? Colors.orange.withOpacity(0.28)
+              : Colors.white.withOpacity(0.06),
+          borderRadius: BorderRadius.circular(22),
+          border: Border.all(
+            color: ativo ? Colors.orange : Colors.white12,
+            width: ativo ? 2 : 1,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 300),
+              child: Text(
+                label,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: ativo ? Colors.white : Colors.white70,
+                  fontSize: 14,
+                  fontWeight: ativo ? FontWeight.bold : FontWeight.normal,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              '$contagem',
+              style: TextStyle(
+                color: ativo ? Colors.orangeAccent : Colors.white38,
+                fontSize: 11,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildProdutoTile(Produto produto) {
+  Widget _buildProdutoTile(Produto produto, {bool destaqueTeclado = false}) {
     final item = _produtosSelecionados[produto.id];
-    final qtd = item == null ? 0 : (item['quantidade'] as int);
+    final qtd =
+        item == null ? 0.0 : (item['quantidade'] as num).toDouble();
     final adicionais =
         (item?['adicionais'] as List?)?.cast<AdicionalProduto>() ?? [];
     final temObs = item?['observacao']?.toString().trim().isNotEmpty == true;
-    final corDestaque = item != null ? Colors.greenAccent : Colors.white;
+    final destacado = _produtoEmDestaque(produto);
+    final corDestaque = item != null
+        ? Colors.greenAccent
+        : (destacado ? Colors.orangeAccent : Colors.white);
     final codigo = (produto.codigo ?? produto.codigoBarras ?? '').trim();
+
+    final corBorda = destaqueTeclado
+        ? Colors.orangeAccent
+        : item != null
+            ? Colors.greenAccent.withOpacity(0.5)
+            : (destacado ? Colors.orangeAccent : Colors.white10);
+    final larguraBorda = destaqueTeclado
+        ? 3.0
+        : (item != null || destacado ? 2.0 : 1.0);
 
     return Container(
       decoration: BoxDecoration(
         color: item != null
             ? Colors.green.withOpacity(0.08)
-            : const Color(0xFF1E1E2E),
+            : (destacado
+                ? Colors.orange.withOpacity(0.10)
+                : const Color(0xFF1E1E2E)),
         borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-          color: item != null
-              ? Colors.greenAccent.withOpacity(0.5)
-              : Colors.white10,
-          width: item != null ? 2 : 1,
-        ),
+        border: Border.all(color: corBorda, width: larguraBorda),
+        boxShadow: destaqueTeclado
+            ? [
+                BoxShadow(
+                  color: Colors.orangeAccent.withOpacity(0.35),
+                  blurRadius: 12,
+                  spreadRadius: 1,
+                ),
+              ]
+            : null,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -11321,7 +12675,10 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
           Expanded(
             child: InkWell(
               borderRadius: BorderRadius.circular(14),
-              onTap: () => _adicionarProduto(produto),
+              onTap: () => produto.vendaFracionada
+                  ? _escolherPeso(produto)
+                  : _adicionarProduto(produto),
+              onLongPress: () => _escolherQuantidade(produto),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(10, 8, 10, 0),
                 child: Column(
@@ -11424,7 +12781,7 @@ class _TelaLancarItensToqueState extends State<_TelaLancarItensToque> {
                         child: FittedBox(
                           fit: BoxFit.scaleDown,
                           child: Text(
-                            '$qtd',
+                            _textoQuantidade(produto, qtd),
                             style: const TextStyle(
                                 color: Colors.white,
                                 fontSize: 16,

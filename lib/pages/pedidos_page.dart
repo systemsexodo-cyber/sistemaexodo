@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sistema_exodo_novo/models/cliente.dart';
 import 'package:intl/intl.dart';
 import 'dart:typed_data';
@@ -21,6 +22,7 @@ import 'entrega_detalhes_page.dart';
 import 'venda_direta_page.dart';
 import '../services/pedido_pdf_service.dart';
 import '../services/auth_service.dart';
+import '../services/whatsapp_service.dart';
 import '../models/empresa.dart';
 import '../widgets/sync_status_widget.dart';
 import 'orcamentos_page.dart';
@@ -45,6 +47,11 @@ class _PedidosPageState extends State<PedidosPage> {
   bool _modoSelecao = false;
   final Set<String> _selecionadosIds = {};
 
+  // Quadro Kanban (modo food): visão em colunas Aguardando / Em andamento /
+  // Pronto. É apenas uma preferência visual por terminal, salva localmente.
+  bool _modoKanban = false;
+  static const String _chaveKanbanFood = 'pedidos_kanban_food';
+
   // Navegação por teclado (setas ↑/↓) na lista de pedidos.
   // _pedidoDestaqueId é o pedido que está com a borda de destaque (null =
   // nenhum) e _cardKeys guarda uma chave por pedido para rolar até o card.
@@ -65,11 +72,46 @@ class _PedidosPageState extends State<PedidosPage> {
     'Pendente',
     'Parcialmente Pago',
     'Em Preparo',
+    'Pronto',
     'Saiu para Entrega',
     'Entregue',
     'Pago',
     'Cancelado',
   ];
+
+  @override
+  void initState() {
+    super.initState();
+    _carregarModoKanban();
+  }
+
+  /// Lê a preferência de visão (lista x kanban) salva neste terminal.
+  Future<void> _carregarModoKanban() async {
+    final prefs = await SharedPreferences.getInstance();
+    final ativo = prefs.getBool(_chaveKanbanFood) ?? false;
+    if (!mounted) return;
+    setState(() => _modoKanban = ativo);
+  }
+
+  /// Alterna entre lista e quadro Kanban e guarda a escolha para o próximo
+  /// acesso. Pensado para operações de food, onde o status da cozinha importa.
+  Future<void> _alternarModoKanban() async {
+    final novo = !_modoKanban;
+    setState(() => _modoKanban = novo);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_chaveKanbanFood, novo);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          novo
+              ? 'Quadro Kanban ativado (Aguardando / Em andamento / Pronto)'
+              : 'Visão em lista ativada',
+        ),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
 
   @override
   void dispose() {
@@ -254,6 +296,19 @@ class _PedidosPageState extends State<PedidosPage> {
                   .toList(),
             ),
             if (!ehCelular) ...[
+              // Alterna lista x quadro Kanban (modo food)
+              IconButton(
+                icon: Icon(
+                  _modoKanban ? Icons.view_list : Icons.view_kanban,
+                  color: _modoKanban
+                      ? Colors.amberAccent
+                      : Theme.of(context).colorScheme.onPrimary,
+                ),
+                tooltip: _modoKanban
+                    ? 'Voltar para a lista'
+                    : 'Quadro Kanban (food)',
+                onPressed: _alternarModoKanban,
+              ),
               // Botão controle de entregas
               IconButton(
                 icon: Icon(Icons.local_shipping, color: Colors.blue.shade800),
@@ -308,9 +363,21 @@ class _PedidosPageState extends State<PedidosPage> {
                         builder: (context) => VendaDiretaPage(),
                       ),
                     );
+                  } else if (valor == 'kanban') {
+                    _alternarModoKanban();
                   }
                 },
                 itemBuilder: (context) => const [
+                  PopupMenuItem(
+                    value: 'kanban',
+                    child: Row(
+                      children: [
+                        Icon(Icons.view_kanban, size: 18, color: Colors.amberAccent),
+                        SizedBox(width: 8),
+                        Text('Quadro Kanban (food)'),
+                      ],
+                    ),
+                  ),
                   PopupMenuItem(
                     value: 'orcamentos',
                     child: Row(
@@ -400,9 +467,11 @@ class _PedidosPageState extends State<PedidosPage> {
                 dataService.pedidos.length,
               ),
 
-            // Lista de pedidos
+            // Lista de pedidos ou quadro Kanban (modo food)
             Expanded(
-              child: pedidos.isEmpty
+              child: _modoKanban
+                  ? _buildKanbanPedidos(pedidos, dataService)
+                  : pedidos.isEmpty
                   ? _buildEmptyState()
                   : _buildListaPedidos(context, pedidos, dataService),
             ),
@@ -1704,6 +1773,7 @@ class _PedidosPageState extends State<PedidosPage> {
         (pedido.linkVendedorId != null && pedido.linkVendedorId!.isNotEmpty) ||
         (pedido.linkVendedorCodigo != null &&
             pedido.linkVendedorCodigo!.isNotEmpty);
+    final isPedidoWhatsApp = pedido.origem == 'WhatsApp';
 
     // Vendedor responsável: primeiro o vendedor do pedido; como fallback,
     // usa os vendedores registrados nos itens. Isso cobre pedidos tradicionais,
@@ -1921,6 +1991,39 @@ class _PedidosPageState extends State<PedidosPage> {
                       runSpacing: 4,
                       children: [
                         buildBadgeVendedor(),
+                        // Badge WhatsApp
+                        if (isPedidoWhatsApp)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.green,
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: Colors.white, width: 1.5),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.chat,
+                                  color: Colors.white,
+                                  size: 14,
+                                ),
+                                SizedBox(width: 4),
+                                Text(
+                                  'WHATSAPP',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        if (isPedidoWhatsApp) const SizedBox(width: 8),
                         // Badge E-commerce
                         if (isPedidoEcommerce)
                           Container(
@@ -1987,6 +2090,7 @@ class _PedidosPageState extends State<PedidosPage> {
                             ),
                           ),
                           const SizedBox(width: 8),
+                          _buildSeloStatusEntrega(pedido, dataService),
                         ] else if (!isPedidoEcommerce) ...[
                           Container(
                             padding: const EdgeInsets.symmetric(
@@ -2085,6 +2189,39 @@ class _PedidosPageState extends State<PedidosPage> {
                       buildBadgeVendedor(),
                       const SizedBox(width: 8),
                     ],
+                    // Badge WhatsApp
+                    if (isPedidoWhatsApp)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.green,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: Colors.white, width: 1.5),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.chat,
+                              color: Colors.white,
+                              size: 14,
+                            ),
+                            SizedBox(width: 4),
+                            Text(
+                              'WHATSAPP',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 11,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    if (isPedidoWhatsApp) const SizedBox(width: 8),
                     // Badge E-commerce
                     if (isPedidoEcommerce)
                       Container(
@@ -2151,6 +2288,7 @@ class _PedidosPageState extends State<PedidosPage> {
                         ),
                       ),
                       const SizedBox(width: 8),
+                      _buildSeloStatusEntrega(pedido, dataService),
                     ] else if (!isPedidoEcommerce) ...[
                       Container(
                         padding: const EdgeInsets.symmetric(
@@ -3083,16 +3221,28 @@ class _PedidosPageState extends State<PedidosPage> {
                   ],
                 ),
 
-              // Linha 5: Botão de Receber em destaque (para pedidos não pagos e não cancelados)
-              if (!isPago && pedido.status.toLowerCase() != 'cancelado') ...[
-                const SizedBox(height: 10),
-                _buildBotaoReceberDestacado(pedido),
-              ],
-              // Linha 6: Botão de Entrega em destaque (para pedidos não pagos e não cancelados)
-              if (!isPago && pedido.status.toLowerCase() != 'cancelado') ...[
-                const SizedBox(height: 8),
-                _buildBotaoEntregaDestacado(pedido, dataService),
-              ],
+                // Botão WhatsApp
+                if (telefone != null && telefone.isNotEmpty) ...[
+                  const SizedBox(width: 2),
+                  IconButton(
+                    onPressed: () => WhatsAppService.abrirWhatsAppDireto(
+                      numero: telefone,
+                      mensagem: 'Olá! Gostaria de falar sobre o pedido #${pedido.numero ?? pedido.id.substring(0, 8)}',
+                    ),
+                    icon: const Icon(
+                      Icons.message,
+                      color: Colors.green,
+                      size: 18,
+                    ),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 32,
+                      minHeight: 32,
+                    ),
+                    tooltip: 'Conversar no WhatsApp',
+                  ),
+                ],
+
             ],
           ),
         ),
@@ -3107,156 +3257,54 @@ class _PedidosPageState extends State<PedidosPage> {
     );
   }
 
-  Widget _buildBotaoReceberDestacado(Pedido pedido) {
-    final isCancelado = pedido.status.toLowerCase() == 'cancelado';
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: isCancelado ? null : () => _abrirRecebimento(context, pedido),
-        borderRadius: BorderRadius.circular(8),
-        child: Container(
-          width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              colors: [Color(0xFF2E7D32), Color(0xFF43A047)],
-              begin: Alignment.centerLeft,
-              end: Alignment.centerRight,
-            ),
-            borderRadius: BorderRadius.circular(8),
-            boxShadow: [
-              BoxShadow(
-                color: const Color(0xFF4CAF50).withOpacity(0.4),
-                blurRadius: 6,
-                offset: const Offset(0, 2),
-              ),
-            ],
-          ),
-          child: const Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.point_of_sale, color: Colors.white, size: 16),
-              SizedBox(width: 6),
-              Text(
-                'RECEBER PAGAMENTO',
-                style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
-                  letterSpacing: 0.3,
-                ),
-              ),
-              SizedBox(width: 4),
-              Icon(Icons.arrow_forward_ios, color: Colors.white, size: 12),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildBotaoEntregaDestacado(Pedido pedido, DataService dataService) {
+  /// Selo compacto com o status da entrega no topo do card.
+  /// Substitui o antigo botao de entrega do rodape: tocar abre o controle de
+  /// entregas quando ja existe uma e cria a entrega quando ainda nao existe.
+  Widget _buildSeloStatusEntrega(Pedido pedido, DataService dataService) {
     final entrega = dataService.getEntregaPorPedido(pedido.id);
+    final cor = entrega != null
+        ? _getCorStatusEntrega(entrega.status)
+        : Colors.orange;
+    final texto = entrega != null
+        ? 'ENTREGA: ${entrega.status.nome.toUpperCase()}'
+        : 'ENTREGA: AGUARDANDO';
 
-    if (entrega != null) {
-      // Entrega já existe - mostrar status
-      return Material(
-        color: Colors.transparent,
-        child: InkWell(
-          onTap: () => Navigator.push(
-            context,
-            MaterialPageRoute(builder: (_) => const EntregasPage()),
-          ),
-          borderRadius: BorderRadius.circular(10),
-          child: Container(
-            width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                colors: [
-                  _getCorStatusEntrega(entrega.status).withOpacity(0.3),
-                  _getCorStatusEntrega(entrega.status).withOpacity(0.1),
-                ],
-                begin: Alignment.centerLeft,
-                end: Alignment.centerRight,
-              ),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: _getCorStatusEntrega(entrega.status).withOpacity(0.5),
-                width: 1,
-              ),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(
-                  Icons.local_shipping,
-                  color: _getCorStatusEntrega(entrega.status),
-                  size: 20,
-                ),
-                const SizedBox(width: 10),
-                Text(
-                  'ENTREGA: ${entrega.status.nome.toUpperCase()}',
-                  style: TextStyle(
-                    color: _getCorStatusEntrega(entrega.status),
-                    fontSize: 14,
-                    fontWeight: FontWeight.bold,
-                    letterSpacing: 0.5,
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Icon(
-                  Icons.arrow_forward_ios,
-                  color: _getCorStatusEntrega(entrega.status),
-                  size: 14,
-                ),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
-
-    // Sem entrega - mostrar botão para criar
-    return Material(
-      color: Colors.transparent,
+    return Tooltip(
+      message: entrega != null
+          ? 'Abrir controle de entregas'
+          : 'Criar entrega para este pedido',
       child: InkWell(
-        onTap: () => _criarEntrega(pedido, dataService),
-        borderRadius: BorderRadius.circular(8),
+        onTap: () {
+          if (entrega != null) {
+            Navigator.push(
+              context,
+              MaterialPageRoute(builder: (_) => const EntregasPage()),
+            );
+          } else {
+            _criarEntrega(pedido, dataService);
+          }
+        },
+        borderRadius: BorderRadius.circular(10),
         child: Container(
-          width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
           decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              colors: [Color(0xFF1E88E5), Color(0xFF42A5F5)],
-              begin: Alignment.centerLeft,
-              end: Alignment.centerRight,
-            ),
-            borderRadius: BorderRadius.circular(8),
-            boxShadow: [
-              BoxShadow(
-                color: const Color(0xFF2196F3).withOpacity(0.4),
-                blurRadius: 6,
-                offset: const Offset(0, 2),
-              ),
-            ],
+            color: cor.withOpacity(0.18),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: cor.withOpacity(0.7)),
           ),
           child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.local_shipping, color: Colors.white, size: 20),
-              SizedBox(width: 6),
+              Icon(Icons.local_shipping, color: cor, size: 12),
+              const SizedBox(width: 4),
               Text(
-                'CRIAR ENTREGA',
+                texto,
                 style: TextStyle(
-                  color: Colors.white,
-                  fontSize: 12,
+                  color: cor,
                   fontWeight: FontWeight.bold,
-                  letterSpacing: 0.3,
+                  fontSize: 10,
                 ),
               ),
-              SizedBox(width: 4),
-              Icon(Icons.add_circle_outline, color: Colors.white, size: 14),
             ],
           ),
         ),

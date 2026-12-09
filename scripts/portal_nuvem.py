@@ -860,7 +860,23 @@ def _comprimir_arquivo(
 VBOXMANAGE = r"C:\\Program Files\\Oracle\\VirtualBox\\VBoxManage.exe"
 TAILSCALE = r"C:\\Program Files\\Tailscale\\tailscale.exe"
 VM_NUVEM = "Ubuntu-Supabase"
-CENTRAL_MONITOR = r"F:\\supabase-local\\monitor_portal_nuvem.py"
+# O monitor da Central morava em F: e a pasta mudou para D: quando o disco
+# trocou de letra. Em vez de fixar uma letra, procura a primeira copia que
+# existir: o botao "Subir Central" continua funcionando depois de mover.
+CENTRAL_MONITOR_CANDIDATOS = (
+    r"D:\supabase-local\monitor_portal_nuvem.py",
+    r"F:\supabase-local\monitor_portal_nuvem.py",
+    r"C:\supabase-local\monitor_portal_nuvem.py",
+)
+
+
+def _achar_central_monitor() -> Path | None:
+    """Caminho do monitor da Central (8091) neste computador, se existir."""
+    for caminho in CENTRAL_MONITOR_CANDIDATOS:
+        arquivo = Path(caminho)
+        if arquivo.is_file():
+            return arquivo
+    return None
 SINCRONIZADOR_EXE = r"C:\\SistemaExodo\\SincronizadorNuvem.exe"
 
 # Regras do Funnel que o site/central/realtime precisam. Ficam aqui para o
@@ -956,6 +972,682 @@ def _status_servicos() -> dict:
     return {"sucesso": True, "itens": itens, "todos_ok": all(i["ok"] for i in itens)}
 
 
+# ============================================================================
+# MENSALIDADES, PAGAMENTOS E LICENCAS (Portal Administrativo)
+# ============================================================================
+_OFFLINE_SEGREDO = bytes.fromhex(
+    "650f736c0e4bb27c2673aa00ddeff3376fb0ec72e275afdc695b207ac3857d48"
+)
+_OFFLINE_ALFABETO = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+_OFFLINE_MAX_DIAS = 30
+_HISTORICO_MAX_REGISTROS = 36
+_HISTORICO_CAMPOS = ("competencia", "valor", "pagamento_id", "pago_em", "origem")
+
+
+def _sp_now():
+    from datetime import datetime, timedelta, timezone
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("America/Sao_Paulo"))
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=-3)))
+
+
+def _competencia_atual_sp() -> str:
+    agora = _sp_now()
+    return f"{agora.year:04d}-{agora.month:02d}"
+
+
+def _supabase_admin_cfg() -> tuple[str, dict]:
+    env = _ler_env_local()
+    chave = (
+        env.get("SUPABASE_SERVICE_ROLE_KEY")
+        or env.get("SUPABASE_ANON_KEY")
+        or ""
+    ).strip()
+    if not chave:
+        raise RuntimeError("Sem SUPABASE_SERVICE_ROLE_KEY no .env do servidor.")
+    base = _base_supabase(env)
+    cabecalhos = {
+        "apikey": chave,
+        "Authorization": "Bearer " + chave,
+        "Accept": "application/json",
+    }
+    return base, cabecalhos
+
+
+def _supabase_rest(
+    base: str,
+    cabecalhos: dict,
+    caminho: str,
+    metodo: str = "GET",
+    payload=None,
+    prefer: str | None = None,
+    timeout: int = 20,
+):
+    import urllib.request
+
+    headers = dict(cabecalhos)
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if prefer:
+        headers["Prefer"] = prefer
+    req = urllib.request.Request(
+        base + caminho,
+        data=data,
+        method=metodo,
+        headers=headers,
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        bruto = resp.read().decode("utf-8", "replace")
+        return json.loads(bruto) if bruto.strip() else None
+
+
+def _parse_configuracoes(bruto) -> dict:
+    if isinstance(bruto, dict):
+        return dict(bruto)
+    if isinstance(bruto, str) and bruto.strip():
+        try:
+            decodificado = json.loads(bruto)
+            if isinstance(decodificado, dict):
+                return decodificado
+        except Exception:
+            pass
+    return {}
+
+
+def _parse_float_positivo(valor) -> float | None:
+    if valor is None or valor == "":
+        return None
+    try:
+        num = float(str(valor).strip().replace(",", "."))
+        if num > 0 and num == num:
+            return round(num, 2)
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _dia_vencimento_configs(configs: dict) -> tuple[int | None, int | None]:
+    """Retorna (dia_bruto, dia_efetivo_max_28) igual a licenca-instalacao/index.ts."""
+    import re
+    from datetime import datetime
+
+    bruto = str(
+        configs.get("data_cobranca") or configs.get("dataCobranca") or ""
+    ).strip()
+    if not bruto:
+        return None, None
+    dia = None
+    m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})", bruto)
+    if m:
+        dia = int(m.group(3))
+    else:
+        try:
+            dia = int(bruto)
+        except ValueError:
+            try:
+                dia = datetime.fromisoformat(bruto.replace("Z", "+00:00")).day
+            except Exception:
+                dia = None
+    if dia is None or dia <= 0:
+        return None, None
+    return dia, min(dia, 28)
+
+
+def _competencia_necessaria_sp(configs: dict) -> str | None:
+    _, dia_efetivo = _dia_vencimento_configs(configs)
+    if dia_efetivo is None:
+        return None
+    hoje = _sp_now()
+    ano, mes = hoje.year, hoje.month
+    if hoje.day < dia_efetivo:
+        mes -= 1
+        if mes == 0:
+            mes = 12
+            ano -= 1
+    return f"{ano:04d}-{mes:02d}"
+
+
+def _ler_historico_mensalidade(configs: dict | None) -> list[dict]:
+    bruto = (configs or {}).get("historico_pagamentos")
+    if not isinstance(bruto, list):
+        return []
+    registros = []
+    for item in bruto:
+        if not isinstance(item, dict):
+            continue
+        reg = {}
+        for campo in _HISTORICO_CAMPOS:
+            if item.get(campo) is not None:
+                reg[campo] = item[campo]
+        comp = str(reg.get("competencia") or "").strip()
+        if not comp:
+            continue
+        reg["competencia"] = comp
+        registros.append(reg)
+    return registros
+
+
+def _chave_historico_mensalidade(reg: dict) -> str:
+    pid = str(reg.get("pagamento_id") or "").strip()
+    return f"pix:{pid}" if pid else f"manual:{reg.get('competencia', '')}"
+
+
+def _registrar_historico_mensalidade(
+    configs: dict,
+    competencia: str,
+    valor: float | None = None,
+    pagamento_id: str | None = None,
+    pago_em: str | None = None,
+    origem: str = "manual",
+) -> list[dict]:
+    from datetime import datetime, timezone
+
+    mes = competencia.strip()
+    pid = (pagamento_id or "").strip()
+    atuais = _ler_historico_mensalidade(configs)
+    if not mes:
+        return atuais
+    chave_nova = f"pix:{pid}" if pid else f"manual:{mes}"
+    filtrados = [r for r in atuais if _chave_historico_mensalidade(r) != chave_nova]
+    novo = {
+        "competencia": mes,
+        "pago_em": (pago_em or "").strip() or datetime.now(timezone.utc).isoformat(),
+        "origem": (origem or "manual").strip() or "manual",
+    }
+    if valor is not None and valor > 0:
+        novo["valor"] = round(float(valor), 2)
+    if pid:
+        novo["pagamento_id"] = pid
+    filtrados.append(novo)
+    return filtrados[-_HISTORICO_MAX_REGISTROS:]
+
+
+def _avancar_data_cobranca_se_passada(data_cobranca: str | None) -> str | None:
+    import calendar
+    import re
+    from datetime import date
+
+    texto = str(data_cobranca or "").strip()
+    if not texto:
+        return None
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", texto)
+    if not m:
+        return texto
+    try:
+        venc = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    except ValueError:
+        return texto
+    dia_orig = venc.day
+    hoje = _sp_now().date()
+    while venc < hoje:
+        ano = venc.year + (1 if venc.month == 12 else 0)
+        mes = 1 if venc.month == 12 else venc.month + 1
+        ultimo_dia = calendar.monthrange(ano, mes)[1]
+        venc = date(ano, mes, min(dia_orig, ultimo_dia))
+    return venc.isoformat()
+
+
+def _avaliar_mensalidade_empresa(configs_bruto) -> dict:
+    configs = _parse_configuracoes(configs_bruto)
+    bloqueado = configs.get("bloqueado") is True or str(configs.get("bloqueado") or "").lower() == "true"
+    status_pg = str(configs.get("status_pagamento") or configs.get("statusPagamento") or "pago").strip().lower()
+    ultimo_mes = str(configs.get("ultimo_mes_pago") or "").strip()
+    comp_atual = _competencia_atual_sp()
+    comp_necessaria = _competencia_necessaria_sp(configs)
+    dia_bruto, dia_efetivo = _dia_vencimento_configs(configs)
+    valor_mensal = _parse_float_positivo(configs.get("valor_mensalidade") or configs.get("valorMensalidade"))
+    data_inicio = str(configs.get("data_inicio") or configs.get("dataInicio") or "").strip() or None
+    data_cobranca = str(configs.get("data_cobranca") or configs.get("dataCobranca") or "").strip() or None
+    link_pagamento = str(configs.get("link_pagamento") or configs.get("linkPagamento") or "").strip() or None
+    limite_dias_offline = configs.get("limite_dias_offline")
+    historico = _ler_historico_mensalidade(configs)
+
+    if bloqueado:
+        em_dia, situacao, motivo = False, "bloqueada", "A empresa está bloqueada manualmente no portal."
+    elif status_pg == "inadimplente":
+        em_dia, situacao, motivo = False, "inadimplente", "A empresa está marcada como inadimplente."
+    elif comp_necessaria:
+        if not ultimo_mes or ultimo_mes < comp_necessaria:
+            em_dia, situacao, motivo = False, "pendente", f"Mensalidade de {comp_necessaria} não confirmada."
+        elif status_pg == "pendente" and ultimo_mes < comp_atual:
+            em_dia, situacao, motivo = False, "pendente", f"Status pendente para {comp_atual}."
+        else:
+            em_dia, situacao, motivo = True, "em_dia", f"Em dia (competência {ultimo_mes} confirmada)."
+    else:
+        if status_pg == "pago" and ultimo_mes:
+            em_dia, situacao, motivo = True, "em_dia", f"Em dia (competência {ultimo_mes} confirmada)."
+        else:
+            em_dia, situacao, motivo = False, "sem_vencimento", "Vencimento não configurado / mensalidade não confirmada."
+
+    return {
+        "em_dia": em_dia,
+        "situacao": situacao,
+        "motivo": motivo,
+        "competencia_atual": comp_atual,
+        "competencia_necessaria": comp_necessaria,
+        "dia_vencimento": dia_bruto,
+        "dia_efetivo": dia_efetivo,
+        "ultimo_mes_pago": ultimo_mes or None,
+        "status_pagamento": status_pg,
+        "bloqueado": bloqueado,
+        "valor_mensalidade": valor_mensal,
+        "data_inicio": data_inicio,
+        "data_cobranca": data_cobranca,
+        "link_pagamento": link_pagamento,
+        "limite_dias_offline": limite_dias_offline,
+        "historico": historico,
+    }
+
+
+def _gerar_codigo_offline(machine_id: str, dias: int | None = None, ate: str | None = None) -> dict:
+    import hashlib
+    import hmac
+    import re
+    from datetime import datetime, timedelta, timezone
+
+    mid = "".join(ch for ch in str(machine_id or "").lower() if ch in "0123456789abcdef")
+    if not re.fullmatch(r"[a-f0-9]{64}", mid):
+        raise RuntimeError("ID do computador inválido: informe os 64 caracteres hexadecimais.")
+
+    epoca = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    agora = datetime.now(timezone.utc)
+
+    if ate and str(ate).strip():
+        m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", str(ate).strip())
+        if not m:
+            raise RuntimeError("Data inválida em 'até'. Use AAAA-MM-DD.")
+        try:
+            alvo = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=timezone.utc)
+        except ValueError as err:
+            raise RuntimeError("Data inexistente em 'até'.") from err
+        dia = (alvo - epoca).days
+    else:
+        d = 30 if dias is None else int(dias)
+        if d < 1 or d > _OFFLINE_MAX_DIAS:
+            raise RuntimeError(f"A validade deve ser de 1 a {_OFFLINE_MAX_DIAS} dias.")
+        alvo = agora + timedelta(days=d)
+        alvo_dia = datetime(alvo.year, alvo.month, alvo.day, tzinfo=timezone.utc)
+        dia = (alvo_dia - epoca).days
+
+    ultimo_instante = epoca + timedelta(days=dia + 1) - timedelta(milliseconds=1)
+    import math
+    dias_validade = math.ceil((ultimo_instante - agora).total_seconds() / 86400.0)
+    if dias_validade < 1:
+        raise RuntimeError("A data escolhida já venceu.")
+    if dias_validade > _OFFLINE_MAX_DIAS + 1:
+        raise RuntimeError(f"Validade máxima permitida é de {_OFFLINE_MAX_DIAS} dias à frente.")
+
+    msg = f"EXODO-OFFLINE-V1|{mid}|{dia}".encode("utf-8")
+    mac = hmac.new(_OFFLINE_SEGREDO, msg, hashlib.sha256).digest()[:5]
+    valor = dia
+    for b in mac:
+        valor = (valor << 8) | b
+
+    chars = ["0"] * 12
+    for i in range(11, -1, -1):
+        chars[i] = _OFFLINE_ALFABETO[valor & 31]
+        valor >>= 5
+    corpo = "".join(chars)
+    codigo = f"EXO-OFF-{corpo[:6]}-{corpo[6:]}"
+    return {
+        "codigo": codigo,
+        "machine_id": mid,
+        "expira_em": ultimo_instante.isoformat(),
+        "dias": dias_validade,
+    }
+
+
+# ============================================================================
+# LICENCAS DE INSTALACAO (renovar maquina/empresa)
+# ============================================================================
+def _renovar_licencas_empresa(
+    base: str,
+    cabecalhos: dict,
+    empresa_id: str | None = None,
+    dias: int = 30,
+    machine_id: str | None = None,
+) -> list[dict]:
+    """Acrescenta `dias` a licenca dos computadores (de uma empresa ou de uma
+    maquina). Mantem a parte ja paga: se ainda faltam 10 dias, passam a 40.
+    E o mesmo efeito do "Dar OK" no app, mas feito pelo portal."""
+    import urllib.parse
+    from datetime import datetime, timedelta, timezone
+
+    mid = "".join(
+        ch for ch in str(machine_id or "").lower() if ch in "0123456789abcdef"
+    )
+    eid = str(empresa_id or "").strip()
+    if not mid and not eid:
+        raise RuntimeError("Informe a empresa ou o ID do computador.")
+    try:
+        dias_int = int(dias)
+    except (TypeError, ValueError):
+        dias_int = 30
+    if dias_int < 1 or dias_int > 3650:
+        raise RuntimeError("A renovacao deve ser de 1 a 3650 dias.")
+
+    consulta = (
+        "/rest/v1/licencas_instalacao"
+        "?select=machine_id,empresa_id,expira_em,renovacoes"
+    )
+    if mid:
+        consulta += "&machine_id=eq." + urllib.parse.quote(mid, safe="")
+    else:
+        consulta += "&empresa_id=eq." + urllib.parse.quote(eid, safe="")
+
+    try:
+        linhas = _supabase_rest(base, cabecalhos, consulta) or []
+    except Exception:
+        return []
+
+    agora = datetime.now(timezone.utc)
+    renovadas = []
+    for linha in linhas:
+        mid_linha = str(linha.get("machine_id") or "")
+        if not mid_linha:
+            continue
+        base_exp = agora
+        try:
+            atual = datetime.fromisoformat(
+                str(linha.get("expira_em") or "").replace("Z", "+00:00")
+            )
+            if atual > base_exp:
+                base_exp = atual
+        except Exception:
+            pass
+        nova_exp = base_exp + timedelta(days=dias_int)
+        try:
+            renovacoes = int(linha.get("renovacoes") or 0) + 1
+        except (TypeError, ValueError):
+            renovacoes = 1
+        _supabase_rest(
+            base, cabecalhos,
+            "/rest/v1/licencas_instalacao?machine_id=eq."
+            + urllib.parse.quote(mid_linha, safe=""),
+            metodo="PATCH",
+            payload={
+                "expira_em": nova_exp.isoformat(),
+                "renovacoes": renovacoes,
+                "bloqueada": False,
+                "atualizada_em": agora.isoformat(),
+            },
+            prefer="return=minimal",
+        )
+        renovadas.append({
+            "machine_id": mid_linha,
+            "empresa_id": linha.get("empresa_id") or eid or None,
+            "expira_em": nova_exp.isoformat(),
+            "dias": dias_int,
+            "renovacoes": renovacoes,
+        })
+    return renovadas
+
+
+# ============================================================================
+# CONCILIACAO AUTOMATICA DO PIX (Mercado Pago)
+# ============================================================================
+_PIX_ESTADO = {
+    "token_configurado": False,
+    "rodando": False,
+    "ultima_conferencia": None,
+    "ultimo_resultado": None,
+    "pendentes": 0,
+}
+_PIX_LOCK = threading.Lock()
+
+
+def _mp_token() -> str:
+    """Token do Mercado Pago (conta que recebe as mensalidades)."""
+    env = _ler_env_local()
+    for chave in (
+        "MERCADO_PAGO_ACCESS_TOKEN",
+        "MERCADO_PAGO_TOKEN",
+        "MP_ACCESS_TOKEN",
+    ):
+        valor = (env.get(chave) or os.environ.get(chave) or "").strip()
+        if valor:
+            return valor
+    return ""
+
+
+def _mp_get(caminho: str, token: str, timeout: int = 25) -> dict:
+    import urllib.request
+
+    req = urllib.request.Request(
+        "https://api.mercadopago.com" + caminho,
+        headers={
+            "Authorization": "Bearer " + token,
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        bruto = resp.read().decode("utf-8", "replace")
+        return json.loads(bruto) if bruto.strip() else {}
+
+
+def _aplicar_pagamento_confirmado(
+    base: str,
+    cabecalhos: dict,
+    empresa: dict,
+    competencia: str,
+    valor: float | None,
+    origem: str = "mercado_pago",
+    pagamento_id: str | None = None,
+    pago_em: str | None = None,
+) -> dict:
+    """Grava a competencia paga na empresa (mesmo efeito do "Dar OK")."""
+    import urllib.parse
+    from datetime import datetime, timezone
+
+    configs = _parse_configuracoes(empresa.get("configuracoes"))
+    historico = _registrar_historico_mensalidade(
+        configs,
+        competencia=competencia,
+        valor=valor,
+        pagamento_id=pagamento_id,
+        pago_em=pago_em,
+        origem=origem,
+    )
+    configs["historico_pagamentos"] = historico
+    configs["status_pagamento"] = "pago"
+    configs["bloqueado"] = False
+    atual_ump = str(configs.get("ultimo_mes_pago") or "").strip()
+    if not atual_ump or competencia >= atual_ump:
+        configs["ultimo_mes_pago"] = competencia
+    data_cob = configs.get("data_cobranca") or configs.get("dataCobranca")
+    if data_cob:
+        configs["data_cobranca"] = _avancar_data_cobranca_se_passada(str(data_cob))
+    if pagamento_id:
+        configs["mercado_pago_payment_id"] = str(pagamento_id)
+        configs["mercado_pago_pago_em"] = (
+            pago_em or _sp_now().isoformat()
+        )
+
+    _supabase_rest(
+        base, cabecalhos,
+        "/rest/v1/empresas?id=eq."
+        + urllib.parse.quote(str(empresa.get("id") or ""), safe=""),
+        metodo="PATCH",
+        payload={
+            "configuracoes": configs,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        },
+        prefer="return=minimal",
+    )
+    return configs
+
+
+def _conferir_pagamentos_pix() -> dict:
+    """Consulta o Mercado Pago e libera sozinho quem pagou o Pix.
+
+    Roda pelo botao do portal e por um laco em segundo plano, para a licenca
+    (e a mensalidade) serem renovadas sem ninguem abrir o app.
+    """
+    import re
+    import urllib.parse
+
+    token = _mp_token()
+    inicio = _sp_now()
+    with _PIX_LOCK:
+        _PIX_ESTADO["rodando"] = True
+        _PIX_ESTADO["token_configurado"] = bool(token)
+
+    resultado = {
+        "sucesso": False,
+        "token_configurado": bool(token),
+        "confirmados": [],
+        "ignorados": 0,
+        "erros": [],
+        "conferido_em": inicio.isoformat(),
+    }
+    try:
+        if not token:
+            raise RuntimeError(
+                "Configure MERCADO_PAGO_ACCESS_TOKEN no .env do portal para "
+                "liberar o Pix automaticamente."
+            )
+
+        from datetime import timedelta, timezone
+
+        fim = inicio.astimezone(timezone.utc)
+        comeco = fim - timedelta(days=60)
+        formato = "%Y-%m-%dT%H:%M:%S.000Z"
+        consulta = (
+            "/v1/payments/search?sort=date_created&criteria=desc"
+            "&range=date_created&begin_date=" + urllib.parse.quote(comeco.strftime(formato))
+            + "&end_date=" + urllib.parse.quote(fim.strftime(formato))
+            + "&limit=100"
+        )
+        dados = _mp_get(consulta, token)
+        pagamentos = dados.get("results") or []
+
+        base, cabecalhos = _supabase_admin_cfg()
+        conhecidos = {}
+        for pagamento in pagamentos:
+            if str(pagamento.get("status") or "").lower() != "approved":
+                resultado["ignorados"] += 1
+                continue
+            achado = re.match(
+                r"^exodo:([^:]+):(\d{4}-(?:0[1-9]|1[0-2]))$",
+                str(pagamento.get("external_reference") or ""),
+            )
+            if not achado:
+                resultado["ignorados"] += 1
+                continue
+            empresa_id, competencia = achado.group(1), achado.group(2)
+
+            if empresa_id not in conhecidos:
+                linhas = _supabase_rest(
+                    base, cabecalhos,
+                    "/rest/v1/empresas?select=id,razao_social,configuracoes&id=eq."
+                    + urllib.parse.quote(empresa_id, safe=""),
+                ) or []
+                conhecidos[empresa_id] = linhas[0] if linhas else None
+            empresa = conhecidos[empresa_id]
+            if not empresa:
+                resultado["erros"].append(
+                    "Pagamento %s: empresa %s nao encontrada."
+                    % (pagamento.get("id"), empresa_id)
+                )
+                continue
+
+            configs = _parse_configuracoes(empresa.get("configuracoes"))
+            if str(configs.get("ultimo_mes_pago") or "") >= competencia:
+                continue
+
+            valor_pago = _parse_float_positivo(pagamento.get("transaction_amount"))
+            esperado = _parse_float_positivo(
+                configs.get("valor_mensalidade") or configs.get("valorMensalidade")
+            )
+            if esperado is not None and valor_pago is not None and abs(esperado - valor_pago) > 0.01:
+                resultado["erros"].append(
+                    "Pagamento %s (%s): valor R$ %s diferente da mensalidade R$ %s."
+                    % (pagamento.get("id"), empresa.get("razao_social"),
+                       valor_pago, esperado)
+                )
+                continue
+
+            pago_em = str(pagamento.get("date_approved") or "") or None
+            novas_configs = _aplicar_pagamento_confirmado(
+                base, cabecalhos, empresa,
+                competencia=competencia,
+                valor=valor_pago,
+                origem="mercado_pago",
+                pagamento_id=str(pagamento.get("id") or ""),
+                pago_em=pago_em,
+            )
+            # Mantem o cache da rodada em dia: dois Pix da mesma empresa nao
+            # podem sobrescrever o historico um do outro.
+            conhecidos[empresa_id] = dict(empresa, configuracoes=novas_configs)
+            renovadas = _renovar_licencas_empresa(
+                base, cabecalhos, empresa_id=empresa_id, dias=30
+            )
+            resultado["confirmados"].append({
+                "empresa_id": empresa_id,
+                "razao_social": empresa.get("razao_social") or "",
+                "competencia": competencia,
+                "valor": valor_pago,
+                "pagamento_id": str(pagamento.get("id") or ""),
+                "licencas_renovadas": renovadas,
+            })
+        resultado["sucesso"] = True
+    except Exception as e:
+        resultado["erro"] = str(e)
+    finally:
+        with _PIX_LOCK:
+            _PIX_ESTADO["rodando"] = False
+            _PIX_ESTADO["ultima_conferencia"] = resultado.get("conferido_em")
+            _PIX_ESTADO["ultimo_resultado"] = resultado
+    return resultado
+
+
+def _log_portal(mensagem: str) -> None:
+    from datetime import datetime
+
+    caminho = ServidorPortal.log_path if "ServidorPortal" in globals() else None
+    if not caminho:
+        return
+    try:
+        with open(caminho, "a", encoding="utf-8") as arq:
+            arq.write("%s %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), mensagem))
+    except OSError:
+        pass
+
+
+def _iniciar_conciliacao_pix(intervalo_segundos: int = 120) -> None:
+    """Laco que confirma o Pix sozinho enquanto o portal estiver aberto."""
+
+    def _laco() -> None:
+        # pequena espera para o servidor terminar de subir
+        time.sleep(10)
+        while True:
+            try:
+                if _mp_token():
+                    res = _conferir_pagamentos_pix()
+                    if res.get("confirmados"):
+                        _log_portal(
+                            "[PIX] %d pagamento(s) confirmado(s) automaticamente: %s"
+                            % (
+                                len(res["confirmados"]),
+                                ", ".join(
+                                    c.get("razao_social") or c.get("empresa_id")
+                                    for c in res["confirmados"]
+                                ),
+                            )
+                        )
+                    elif res.get("erro"):
+                        _log_portal("[PIX] %s" % res.get("erro"))
+            except Exception as erro:  # nunca derrubar o laco
+                _log_portal("[PIX] falha na conciliacao: %s" % erro)
+            time.sleep(max(30, int(intervalo_segundos)))
+
+    threading.Thread(target=_laco, name="conciliacao-pix", daemon=True).start()
+
+
 class ServidorPortal(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1001,8 +1693,11 @@ class ServidorPortal(BaseHTTPRequestHandler):
     def _e_admin(self, caminho: str) -> bool:
         # `/central-nuvem` e o endereco que a tela "Central da Nuvem" do app
         # carrega; `/central-servidor` e o nome historico do mesmo painel.
+        # `/licencas` e `/pagamentos` abrem a pagina exclusiva de licencas/pagamentos.
         return caminho == "/central-servidor" or caminho.startswith("/central-servidor/") or \
                caminho == "/central-nuvem" or caminho.startswith("/central-nuvem/") or \
+               caminho in ("/licencas", "/pagamentos") or \
+               caminho.startswith("/licencas/") or caminho.startswith("/pagamentos/") or \
                caminho == "/admin" or caminho.startswith("/admin/")
 
     def _responder(self, metodo: str, com_corpo: bool) -> None:
@@ -1122,12 +1817,29 @@ class ServidorPortal(BaseHTTPRequestHandler):
 
     # ---------------------------------------------------------------- admin
     def _admin(self, metodo: str, caminho: str, com_corpo: bool) -> None:
-        """Admin panel routes: /central-servidor/ (UI) and /admin/ (API)."""
+        """Admin panel routes: /central-servidor/ (UI), /licencas/ (UI) and /admin/ (API)."""
         # Normalize path
-        if caminho in ("/central-servidor", "/central-nuvem"):
+        if caminho in ("/central-servidor", "/central-nuvem", "/licencas", "/pagamentos"):
             caminho = caminho + "/"
         if caminho == "/admin":
             caminho = "/admin/"
+
+        # Serve dedicated Licenses & Payments UI
+        if (
+            caminho.startswith("/licencas/")
+            or caminho.startswith("/pagamentos/")
+            or caminho.startswith("/central-servidor/licencas")
+            or caminho.startswith("/central-servidor/pagamentos")
+        ):
+            if metodo not in ("GET", "HEAD"):
+                self._erro(405, "Metodo nao permitido")
+                return
+            licencas_html = Path(__file__).resolve().parent / "licencas_panel.html"
+            if not licencas_html.is_file():
+                self._erro(404, "Pagina de licencas nao encontrada (scripts/licencas_panel.html)")
+                return
+            self._servir_arquivo_admin(licencas_html, com_corpo)
+            return
 
         # Serve admin UI
         if caminho.startswith("/central-servidor/") or caminho.startswith("/central-nuvem/"):
@@ -2401,9 +3113,9 @@ pre{background:#0f172a;border:1px solid #334155;padding:1rem;overflow:auto;max-h
                     if _porta_aberta(8091):
                         self._json_response({"sucesso": True, "acao": acao, "mensagem": "A Central ja estava rodando na 8091."})
                         return
-                    script = Path(CENTRAL_MONITOR)
-                    if not script.is_file():
-                        self._json_response({"sucesso": False, "acao": acao, "erro": "nao encontrei " + CENTRAL_MONITOR}, 500)
+                    script = _achar_central_monitor()
+                    if script is None or not script.is_file():
+                        self._json_response({"sucesso": False, "acao": acao, "erro": "nao encontrei o monitor da Central em D:/F:/C:\\supabase-local"}, 500)
                         return
                     pythonw = Path(sys.executable).with_name("pythonw.exe")
                     _sp.Popen(
@@ -2484,37 +3196,101 @@ pre{background:#0f172a;border:1px solid #334155;padding:1rem;overflow:auto;max-h
                 limite = max(1, min(limite, 1000))
                 empresa = (consulta.get("empresa") or [""])[0].strip()
 
-                alvo = (
-                    base + "/rest/v1/licencas_ativacao?select=codigo,empresa_id,"
-                    "observacao,revogado,expira_em,usada_por,usada_em,criado_em"
-                    "&order=criado_em.desc&limit=%d" % limite
-                )
-                if empresa:
-                    alvo += "&empresa_id=eq." + urllib.parse.quote(empresa, safe="")
-                req = urllib.request.Request(alvo, headers={
+                campos = ("codigo,empresa_id,machine_id,observacao,revogado,"
+                          "expira_em,usada_por,usada_em,criado_em")
+
+                def _url_listagem(selecao):
+                    url = (base + "/rest/v1/licencas_ativacao?select=" + selecao +
+                           "&order=criado_em.desc&limit=%d" % limite)
+                    if empresa:
+                        url += "&empresa_id=eq." + urllib.parse.quote(empresa, safe="")
+                    return url
+
+                codigos = None
+                # A coluna machine_id existe depois da migracao 023; numa nuvem
+                # antiga a listagem ainda funciona, so sem o vinculo exibido.
+                for selecao in (campos, campos.replace("machine_id,", "")):
+                    req = urllib.request.Request(_url_listagem(selecao), headers={
+                        "apikey": chave,
+                        "Authorization": "Bearer " + chave,
+                        "Accept": "application/json",
+                    })
+                    try:
+                        with urllib.request.urlopen(req, timeout=20) as resp:
+                            codigos = json.loads(resp.read().decode("utf-8", "replace"))
+                        break
+                    except urllib.error.HTTPError as erro:
+                        if erro.code == 404:
+                            raise RuntimeError(
+                                "Tabela licencas_ativacao nao existe na nuvem: rode a "
+                                "migracao scripts/migrations/021_codigos_ativacao.sql."
+                            )
+                        detalhe = erro.read().decode("utf-8", "replace")[:300]
+                        if (erro.code == 400 and "machine_id" in detalhe
+                                and selecao == campos):
+                            continue
+                        raise RuntimeError(
+                            "A nuvem recusou a listagem de codigos (HTTP %s): %s"
+                            % (erro.code, detalhe)
+                        )
+                import re as _re
+                cab_enr = {
                     "apikey": chave,
                     "Authorization": "Bearer " + chave,
                     "Accept": "application/json",
-                })
-                try:
-                    with urllib.request.urlopen(req, timeout=20) as resp:
-                        codigos = json.loads(resp.read().decode("utf-8", "replace"))
-                except urllib.error.HTTPError as erro:
-                    if erro.code == 404:
-                        raise RuntimeError(
-                            "Tabela licencas_ativacao nao existe na nuvem: rode a "
-                            "migracao scripts/migrations/021_codigos_ativacao.sql."
-                        )
-                    raise
-                response = {"sucesso": True, "codigos": codigos or []}
+                }
+                def _buscar_enr(path_enr):
+                    try:
+                        req_e = urllib.request.Request(base + path_enr, headers=cab_enr)
+                        with urllib.request.urlopen(req_e, timeout=15) as resp_e:
+                            return json.loads(resp_e.read().decode("utf-8", "replace")) or []
+                    except Exception:
+                        return []
+
+                empresas_lista = _buscar_enr("/rest/v1/empresas?select=id,razao_social,nome_fantasia")
+                licencas_lista = _buscar_enr("/rest/v1/licencas_instalacao?select=machine_id,machine_name,empresa_id")
+                pedidos_lista = _buscar_enr("/rest/v1/licencas_renovacao_pedidos?select=machine_id,machine_name,empresa_id")
+
+                emp_por_id = {str(e.get("id")): e for e in empresas_lista if e.get("id")}
+                maq_por_id = {}
+                for item in pedidos_lista + licencas_lista:
+                    mid_i = str(item.get("machine_id") or "").strip().lower()
+                    if not mid_i:
+                        continue
+                    atual = maq_por_id.get(mid_i, {})
+                    if item.get("machine_name"):
+                        atual["machine_name"] = item.get("machine_name")
+                    if item.get("empresa_id"):
+                        atual["empresa_id"] = item.get("empresa_id")
+                    maq_por_id[mid_i] = atual
+
+                lista_codigos = codigos or []
+                for c in lista_codigos:
+                    mid_c = str(c.get("machine_id") or c.get("usada_por") or "").strip().lower()
+                    if not mid_c:
+                        m_obs = _re.search(r"maquina\s+([a-f0-9]{64})", str(c.get("observacao") or ""), _re.I)
+                        if m_obs:
+                            mid_c = m_obs.group(1).lower()
+                    info_maq = maq_por_id.get(mid_c, {})
+                    eid_c = str(c.get("empresa_id") or info_maq.get("empresa_id") or "").strip()
+                    info_emp = emp_por_id.get(eid_c, {})
+                    c["machine_id_resolvido"] = mid_c or None
+                    c["machine_name"] = info_maq.get("machine_name") or ""
+                    c["empresa_id_resolvido"] = eid_c or None
+                    c["empresa_nome"] = info_emp.get("razao_social") or ""
+                    c["empresa_fantasia"] = info_emp.get("nome_fantasia") or ""
+
+                response = {"sucesso": True, "codigos": lista_codigos}
             except Exception as e:
                 response = {"sucesso": False, "erro": str(e), "codigos": []}
             self._json_response(response)
             return
 
         if api_path == "codigos-ativacao" and metodo == "POST":
-            # Gera codigos novos (uso unico, um por computador) e grava direto na
-            # nuvem. Mesmo alfabeto/formato do gerador de terminal
+            # Gera codigos novos (uso unico) PRESOS a um computador: a nuvem so
+            # aceita o codigo na maquina cujo ID foi informado aqui. Sem o ID
+            # nao gera, porque um codigo sem vinculo ativaria qualquer maquina.
+            # Mesmo alfabeto/formato do gerador de terminal
             # (tools/licencas/gerar_codigos_ativacao.js): sem 0/O/1/I.
             try:
                 import datetime as _dt
@@ -2541,17 +3317,22 @@ pre{background:#0f172a;border:1px solid #334155;padding:1rem;overflow:auto;max-h
                         datetime.now(timezone.utc) + _dt.timedelta(days=dias)
                     ).isoformat()
 
-                # ID do computador (opcional): o operador cola o ID que aparece
-                # na tela de ativacao. Fica gravado no codigo (observacao) para
-                # a Central saber para qual maquina aquele codigo foi emitido;
-                # o vinculo de verdade acontece na ativacao, porque a licenca
-                # nasce com machine_id + a empresa do codigo.
+                # ID do computador (obrigatorio): o operador cola o ID que
+                # aparece na tela de ativacao e ele vai gravado na coluna
+                # machine_id. A nuvem confere esse campo na ativacao e recusa
+                # o codigo em qualquer outra maquina.
                 import re as _re
                 maquina_id = "".join(
                     ch for ch in str(params.get("machine_id") or "").lower()
                     if ch.isalnum()
                 )
-                if maquina_id and not _re.fullmatch(r"[a-f0-9]{64}", maquina_id):
+                if not maquina_id:
+                    raise RuntimeError(
+                        "Informe o ID do computador que vai usar o codigo (o ID "
+                        "de 64 caracteres que aparece na tela de ativacao). Sem "
+                        "ele o codigo valeria para qualquer maquina."
+                    )
+                if not _re.fullmatch(r"[a-f0-9]{64}", maquina_id):
                     raise RuntimeError(
                         "ID do computador invalido: cole o ID completo da tela de "
                         "ativacao (64 caracteres)."
@@ -2568,9 +3349,8 @@ pre{background:#0f172a;border:1px solid #334155;padding:1rem;overflow:auto;max-h
 
                 alfabeto = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
                 observacao = "venda com empresa vinculada" if empresa_id else ""
-                if maquina_id:
-                    observacao = ("maquina " + maquina_id +
-                                  (" | " + observacao if observacao else ""))
+                observacao = ("maquina " + maquina_id +
+                              (" | " + observacao if observacao else ""))
                 linhas = []
                 exibicao = []
                 for _ in range(quantidade):
@@ -2578,6 +3358,7 @@ pre{background:#0f172a;border:1px solid #334155;padding:1rem;overflow:auto;max-h
                     linhas.append({
                         "codigo": bruto,
                         "empresa_id": empresa_id or None,
+                        "machine_id": maquina_id,
                         "expira_em": expira_em,
                         "observacao": observacao,
                     })
@@ -2605,6 +3386,11 @@ pre{background:#0f172a;border:1px solid #334155;padding:1rem;overflow:auto;max-h
                         raise RuntimeError(
                             "Tabela licencas_ativacao nao existe na nuvem: rode a "
                             "migracao scripts/migrations/021_codigos_ativacao.sql."
+                        )
+                    if erro.code == 400 and "machine_id" in detalhe:
+                        raise RuntimeError(
+                            "A nuvem nao tem a coluna machine_id: rode a migracao "
+                            "scripts/migrations/023_codigos_ativacao_maquina.sql."
                         )
                     raise RuntimeError(
                         "A nuvem recusou os codigos (HTTP %s): %s"
@@ -2730,6 +3516,539 @@ pre{background:#0f172a;border:1px solid #334155;padding:1rem;overflow:auto;max-h
                 response = {"sucesso": True, "maquinas": maquinas}
             except Exception as e:
                 response = {"sucesso": False, "erro": str(e), "maquinas": []}
+            self._json_response(response)
+            return
+
+        if api_path == "mensalidades" and metodo == "GET":
+            try:
+                import urllib.error
+
+                base, cabecalhos = _supabase_admin_cfg()
+                empresas = _supabase_rest(
+                    base, cabecalhos,
+                    "/rest/v1/empresas?select=id,razao_social,nome_fantasia,cnpj,email,telefone,configuracoes,updated_at"
+                    "&order=razao_social.asc",
+                ) or []
+
+                try:
+                    maquinas = _supabase_rest(
+                        base, cabecalhos,
+                        "/rest/v1/licencas_instalacao?select=machine_id,machine_name,empresa_id,emitida_em,expira_em,renovacoes,bloqueada",
+                    ) or []
+                except urllib.error.HTTPError:
+                    maquinas = []
+
+                agora_utc = datetime.now(timezone.utc)
+                maquinas_por_emp: dict[str, list] = {}
+                for m in maquinas:
+                    eid = str(m.get("empresa_id") or "").strip()
+                    if not eid:
+                        continue
+                    try:
+                        exp = datetime.fromisoformat(str(m.get("expira_em")).replace("Z", "+00:00"))
+                        dias = (exp - agora_utc).days
+                    except Exception:
+                        dias = None
+                    maquinas_por_emp.setdefault(eid, []).append({
+                        "machine_id": m.get("machine_id"),
+                        "machine_name": m.get("machine_name") or "",
+                        "expira_em": m.get("expira_em"),
+                        "dias_restantes": dias,
+                        "bloqueada": bool(m.get("bloqueada")),
+                        "renovacoes": m.get("renovacoes") or 0,
+                    })
+
+                comp_atual = _competencia_atual_sp()
+                lista = []
+                total_em_dia = 0
+                total_pendentes = 0
+                total_bloqueadas = 0
+                receita_prevista = 0.0
+                recebido_mes = 0.0
+
+                for emp in empresas:
+                    eid = str(emp.get("id") or "")
+                    info = _avaliar_mensalidade_empresa(emp.get("configuracoes"))
+                    v_mensal = info["valor_mensalidade"]
+                    if v_mensal:
+                        receita_prevista += v_mensal
+                    for reg in info["historico"]:
+                        if reg.get("competencia") == comp_atual:
+                            v_reg = _parse_float_positivo(reg.get("valor"))
+                            if v_reg:
+                                recebido_mes += v_reg
+                    if info["em_dia"]:
+                        total_em_dia += 1
+                    else:
+                        total_pendentes += 1
+                    if info["bloqueado"] or info["situacao"] in ("bloqueada", "inadimplente"):
+                        total_bloqueadas += 1
+
+                    lista.append({
+                        "id": eid,
+                        "razao_social": emp.get("razao_social") or "",
+                        "nome_fantasia": emp.get("nome_fantasia") or "",
+                        "cnpj": emp.get("cnpj") or "",
+                        "email": emp.get("email") or "",
+                        "telefone": emp.get("telefone") or "",
+                        "updated_at": emp.get("updated_at"),
+                        "maquinas": maquinas_por_emp.get(eid, []),
+                        **info,
+                    })
+
+                response = {
+                    "sucesso": True,
+                    "competencia_atual": comp_atual,
+                    "empresas": lista,
+                    "resumo": {
+                        "total": len(lista),
+                        "em_dia": total_em_dia,
+                        "pendentes": total_pendentes,
+                        "bloqueadas": total_bloqueadas,
+                        "receita_prevista": round(receita_prevista, 2),
+                        "recebido_mes": round(recebido_mes, 2),
+                    },
+                }
+            except Exception as e:
+                response = {"sucesso": False, "erro": str(e), "empresas": [], "resumo": {}}
+            self._json_response(response)
+            return
+
+        if api_path == "mensalidades/dar-ok" and metodo == "POST":
+            try:
+                import re
+                import urllib.parse
+
+                body = self._corpo_da_requisicao()
+                params = json.loads(body.decode("utf-8")) if body else {}
+                empresa_id = str(params.get("empresa_id") or "").strip()
+                if not empresa_id:
+                    raise RuntimeError("Informe a empresa para confirmar o pagamento.")
+
+                competencia = str(params.get("competencia") or _competencia_atual_sp()).strip()
+                if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", competencia):
+                    raise RuntimeError("Competência inválida. Use o formato AAAA-MM (ex.: 2026-12).")
+
+                origem = str(params.get("origem") or "manual").strip() or "manual"
+                pagamento_id = str(params.get("pagamento_id") or "").strip() or None
+                pago_em = str(params.get("pago_em") or "").strip() or None
+                avancar_venc = params.get("avancar_vencimento", True)
+                atualizar_valor = params.get("atualizar_valor", False)
+
+                base, cabecalhos = _supabase_admin_cfg()
+                rows = _supabase_rest(
+                    base, cabecalhos,
+                    "/rest/v1/empresas?select=id,razao_social,configuracoes&id=eq."
+                    + urllib.parse.quote(empresa_id, safe=""),
+                ) or []
+                if not rows:
+                    raise RuntimeError("Empresa não encontrada na nuvem.")
+
+                configs = _parse_configuracoes(rows[0].get("configuracoes"))
+                valor_param = _parse_float_positivo(params.get("valor"))
+                if params.get("valor") not in (None, "") and valor_param is None:
+                    raise RuntimeError("Informe um valor de pagamento válido (> 0).")
+                valor_efetivo = valor_param or _parse_float_positivo(
+                    configs.get("valor_mensalidade") or configs.get("valorMensalidade")
+                )
+
+                historico = _registrar_historico_mensalidade(
+                    configs,
+                    competencia=competencia,
+                    valor=valor_efetivo,
+                    pagamento_id=pagamento_id,
+                    pago_em=pago_em,
+                    origem=origem,
+                )
+                configs["historico_pagamentos"] = historico
+                configs["status_pagamento"] = "pago"
+                configs["bloqueado"] = False
+
+                atual_ump = str(configs.get("ultimo_mes_pago") or "").strip()
+                if params.get("forcar_ultimo_mes") or not atual_ump or competencia >= atual_ump:
+                    configs["ultimo_mes_pago"] = competencia
+
+                if valor_param is not None and (atualizar_valor or not configs.get("valor_mensalidade")):
+                    configs["valor_mensalidade"] = valor_param
+
+                if avancar_venc:
+                    data_cob = configs.get("data_cobranca") or configs.get("dataCobranca")
+                    if data_cob:
+                        configs["data_cobranca"] = _avancar_data_cobranca_se_passada(str(data_cob))
+
+                _supabase_rest(
+                    base, cabecalhos,
+                    "/rest/v1/empresas?id=eq." + urllib.parse.quote(empresa_id, safe=""),
+                    metodo="PATCH",
+                    payload={
+                        "configuracoes": configs,
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                    prefer="return=minimal",
+                )
+
+                # Pagamento confirmado = licenca do computador renovada aqui
+                # mesmo, sem esperar o cliente abrir o app.
+                try:
+                    licencas_renovadas = _renovar_licencas_empresa(
+                        base, cabecalhos, empresa_id=empresa_id, dias=30
+                    )
+                except Exception as erro_renovacao:
+                    licencas_renovadas = []
+                    self.log_message(
+                        "aviso: nao renovei licencas da empresa %s: %s",
+                        empresa_id, erro_renovacao,
+                    )
+
+                response = {
+                    "sucesso": True,
+                    "empresa_id": empresa_id,
+                    "razao_social": rows[0].get("razao_social") or "",
+                    "competencia": competencia,
+                    "licencas_renovadas": licencas_renovadas,
+                    **_avaliar_mensalidade_empresa(configs),
+                }
+            except Exception as e:
+                response = {"sucesso": False, "erro": str(e)}
+            self._json_response(response)
+            return
+
+        if api_path == "mensalidades/salvar" and metodo == "POST":
+            try:
+                import re
+                import urllib.parse
+
+                body = self._corpo_da_requisicao()
+                params = json.loads(body.decode("utf-8")) if body else {}
+                empresa_id = str(params.get("empresa_id") or "").strip()
+                if not empresa_id:
+                    raise RuntimeError("Informe a empresa.")
+
+                base, cabecalhos = _supabase_admin_cfg()
+                rows = _supabase_rest(
+                    base, cabecalhos,
+                    "/rest/v1/empresas?select=id,razao_social,configuracoes&id=eq."
+                    + urllib.parse.quote(empresa_id, safe=""),
+                ) or []
+                if not rows:
+                    raise RuntimeError("Empresa não encontrada na nuvem.")
+
+                configs = _parse_configuracoes(rows[0].get("configuracoes"))
+
+                def _limpar_str(chave: str):
+                    if chave not in params:
+                        return None, False
+                    val = str(params.get(chave) or "").strip()
+                    return (val if val else None), True
+
+                data_inicio, tem_di = _limpar_str("data_inicio")
+                if tem_di:
+                    configs["data_inicio"] = data_inicio
+
+                data_cobranca, tem_dc = _limpar_str("data_cobranca")
+                if tem_dc:
+                    configs["data_cobranca"] = data_cobranca
+
+                link_pg, tem_lp = _limpar_str("link_pagamento")
+                if tem_lp:
+                    configs["link_pagamento"] = link_pg
+
+                if "valor_mensalidade" in params:
+                    bruto_v = params.get("valor_mensalidade")
+                    if bruto_v in (None, ""):
+                        configs["valor_mensalidade"] = None
+                    else:
+                        v_num = _parse_float_positivo(bruto_v)
+                        if v_num is None:
+                            raise RuntimeError("Informe um valor mensal válido (> 0).")
+                        configs["valor_mensalidade"] = v_num
+
+                if "status_pagamento" in params:
+                    st = str(params.get("status_pagamento") or "pago").strip().lower()
+                    if st not in ("pago", "pendente", "inadimplente"):
+                        raise RuntimeError("Status de pagamento inválido.")
+                    configs["status_pagamento"] = st
+
+                if "bloqueado" in params:
+                    configs["bloqueado"] = bool(params.get("bloqueado"))
+
+                if "ultimo_mes_pago" in params:
+                    ump = str(params.get("ultimo_mes_pago") or "").strip()
+                    if ump and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", ump):
+                        raise RuntimeError("Último mês pago inválido. Use AAAA-MM.")
+                    configs["ultimo_mes_pago"] = ump or None
+
+                if "limite_dias_offline" in params:
+                    ldo = params.get("limite_dias_offline")
+                    if ldo in (None, ""):
+                        configs.pop("limite_dias_offline", None)
+                    else:
+                        try:
+                            n = int(ldo)
+                            if n < 1 or n > 365:
+                                raise ValueError()
+                            configs["limite_dias_offline"] = n
+                        except (TypeError, ValueError):
+                            raise RuntimeError("Limite de dias offline deve ser entre 1 e 365.")
+
+                _supabase_rest(
+                    base, cabecalhos,
+                    "/rest/v1/empresas?id=eq." + urllib.parse.quote(empresa_id, safe=""),
+                    metodo="PATCH",
+                    payload={
+                        "configuracoes": configs,
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                    prefer="return=minimal",
+                )
+
+                response = {
+                    "sucesso": True,
+                    "empresa_id": empresa_id,
+                    "razao_social": rows[0].get("razao_social") or "",
+                    **_avaliar_mensalidade_empresa(configs),
+                }
+            except Exception as e:
+                response = {"sucesso": False, "erro": str(e)}
+            self._json_response(response)
+            return
+
+        if api_path == "mensalidades/remover-pagamento" and metodo == "POST":
+            try:
+                import urllib.parse
+
+                body = self._corpo_da_requisicao()
+                params = json.loads(body.decode("utf-8")) if body else {}
+                empresa_id = str(params.get("empresa_id") or "").strip()
+                competencia = str(params.get("competencia") or "").strip()
+                pagamento_id = str(params.get("pagamento_id") or "").strip()
+                if not empresa_id or not competencia:
+                    raise RuntimeError("Informe a empresa e a competência.")
+
+                base, cabecalhos = _supabase_admin_cfg()
+                rows = _supabase_rest(
+                    base, cabecalhos,
+                    "/rest/v1/empresas?select=id,razao_social,configuracoes&id=eq."
+                    + urllib.parse.quote(empresa_id, safe=""),
+                ) or []
+                if not rows:
+                    raise RuntimeError("Empresa não encontrada na nuvem.")
+
+                configs = _parse_configuracoes(rows[0].get("configuracoes"))
+                chave_alvo = f"pix:{pagamento_id}" if pagamento_id else f"manual:{competencia}"
+                atuais = _ler_historico_mensalidade(configs)
+                novos = [r for r in atuais if _chave_historico_mensalidade(r) != chave_alvo]
+                configs["historico_pagamentos"] = novos
+
+                if params.get("recalcular_ultimo_mes", True):
+                    comps = sorted(
+                        [r["competencia"] for r in novos if r.get("competencia")],
+                    )
+                    configs["ultimo_mes_pago"] = comps[-1] if comps else None
+
+                _supabase_rest(
+                    base, cabecalhos,
+                    "/rest/v1/empresas?id=eq." + urllib.parse.quote(empresa_id, safe=""),
+                    metodo="PATCH",
+                    payload={
+                        "configuracoes": configs,
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                    prefer="return=minimal",
+                )
+
+                response = {
+                    "sucesso": True,
+                    "empresa_id": empresa_id,
+                    **_avaliar_mensalidade_empresa(configs),
+                }
+            except Exception as e:
+                response = {"sucesso": False, "erro": str(e)}
+            self._json_response(response)
+            return
+
+        if api_path == "codigo-offline" and metodo == "POST":
+            try:
+                body = self._corpo_da_requisicao()
+                params = json.loads(body.decode("utf-8")) if body else {}
+                machine_id = params.get("machine_id") or ""
+                ate = params.get("ate") or None
+                dias = params.get("dias")
+                dias_int = int(dias) if dias not in (None, "") and not ate else None
+                res_off = _gerar_codigo_offline(machine_id, dias=dias_int, ate=ate)
+                response = {"sucesso": True, **res_off}
+            except Exception as e:
+                response = {"sucesso": False, "erro": str(e)}
+            self._json_response(response)
+            return
+
+        if api_path == "renovacoes-pedidos" and metodo == "GET":
+            try:
+                import urllib.error
+
+                base, cabecalhos = _supabase_admin_cfg()
+                try:
+                    pedidos = _supabase_rest(
+                        base, cabecalhos,
+                        "/rest/v1/licencas_renovacao_pedidos?select=machine_id,machine_name,"
+                        "empresa_id,license_expira_em,status,codigo,codigo_expira_em,"
+                        "pedidos,criado_em,atualizado_em,liberado_em"
+                        "&order=atualizado_em.desc&limit=100",
+                    ) or []
+                except urllib.error.HTTPError as erro:
+                    if erro.code == 404:
+                        response = {
+                            "sucesso": True,
+                            "tabela_ausente": True,
+                            "pedidos": [],
+                            "aviso": "Tabela licencas_renovacao_pedidos ainda não existe (migração 024).",
+                        }
+                        self._json_response(response)
+                        return
+                    raise
+
+                try:
+                    empresas = _supabase_rest(base, cabecalhos, "/rest/v1/empresas?select=id,razao_social") or []
+                except Exception:
+                    empresas = []
+                nomes = {str(e.get("id")): (e.get("razao_social") or "") for e in empresas}
+                for p in pedidos:
+                    p["empresa_nome"] = nomes.get(str(p.get("empresa_id")), "")
+                response = {"sucesso": True, "pedidos": pedidos}
+            except Exception as e:
+                response = {"sucesso": False, "erro": str(e), "pedidos": []}
+            self._json_response(response)
+            return
+
+        if api_path == "renovacoes-pedidos/liberar" and metodo == "POST":
+            try:
+                import urllib.parse
+
+                body = self._corpo_da_requisicao()
+                params = json.loads(body.decode("utf-8")) if body else {}
+                machine_id = str(params.get("machine_id") or "").strip().lower()
+                ate = params.get("ate") or None
+                dias = params.get("dias")
+                dias_int = int(dias) if dias not in (None, "") and not ate else (None if ate else 30)
+
+                base, cabecalhos = _supabase_admin_cfg()
+                if params.get("todos"):
+                    alvos = _supabase_rest(
+                        base, cabecalhos,
+                        "/rest/v1/licencas_renovacao_pedidos?status=eq.pendente&select=machine_id",
+                    ) or []
+                    machine_ids = [str(a.get("machine_id") or "").strip().lower() for a in alvos if a.get("machine_id")]
+                else:
+                    if not machine_id:
+                        raise RuntimeError("Informe o ID do computador.")
+                    machine_ids = [machine_id]
+
+                agora = datetime.now(timezone.utc).isoformat()
+                liberados = []
+                for mid in machine_ids:
+                    res_off = _gerar_codigo_offline(mid, dias=dias_int, ate=ate)
+                    _supabase_rest(
+                        base, cabecalhos,
+                        "/rest/v1/licencas_renovacao_pedidos?machine_id=eq."
+                        + urllib.parse.quote(mid, safe=""),
+                        metodo="PATCH",
+                        payload={
+                            "status": "liberado",
+                            "codigo": res_off["codigo"],
+                            "codigo_expira_em": res_off["expira_em"],
+                            "liberado_em": agora,
+                            "atualizado_em": agora,
+                        },
+                        prefer="return=minimal",
+                    )
+                    liberados.append(res_off)
+                response = {"sucesso": True, "liberados": liberados}
+            except Exception as e:
+                response = {"sucesso": False, "erro": str(e)}
+            self._json_response(response)
+            return
+
+        if api_path == "licencas-instalacao/atualizar" and metodo == "POST":
+            try:
+                import re
+                import urllib.parse
+
+                body = self._corpo_da_requisicao()
+                params = json.loads(body.decode("utf-8")) if body else {}
+                machine_id = "".join(
+                    ch for ch in str(params.get("machine_id") or "").lower()
+                    if ch in "0123456789abcdef"
+                )
+                if not re.fullmatch(r"[a-f0-9]{64}", machine_id):
+                    raise RuntimeError("ID do computador inválido.")
+
+                patch = {"atualizada_em": datetime.now(timezone.utc).isoformat()}
+                if "bloqueada" in params:
+                    patch["bloqueada"] = bool(params.get("bloqueada"))
+                if "empresa_id" in params:
+                    eid = str(params.get("empresa_id") or "").strip()
+                    patch["empresa_id"] = eid or None
+
+                base, cabecalhos = _supabase_admin_cfg()
+                _supabase_rest(
+                    base, cabecalhos,
+                    "/rest/v1/licencas_instalacao?machine_id=eq."
+                    + urllib.parse.quote(machine_id, safe=""),
+                    metodo="PATCH",
+                    payload=patch,
+                    prefer="return=minimal",
+                )
+                response = {"sucesso": True, "machine_id": machine_id, **patch}
+            except Exception as e:
+                response = {"sucesso": False, "erro": str(e)}
+            self._json_response(response)
+            return
+
+        if api_path == "licencas/renovar" and metodo == "POST":
+            # Renova a licenca de instalacao (30 dias por padrao) de uma
+            # empresa inteira ou de um computador especifico.
+            try:
+                body = self._corpo_da_requisicao()
+                params = json.loads(body.decode("utf-8")) if body else {}
+                empresa_id = str(params.get("empresa_id") or "").strip()
+                machine_id = str(params.get("machine_id") or "").strip()
+                if not empresa_id and not machine_id:
+                    raise RuntimeError("Informe a empresa ou o computador.")
+                try:
+                    dias = int(params.get("dias") or 30)
+                except (TypeError, ValueError):
+                    dias = 30
+                base, cabecalhos = _supabase_admin_cfg()
+                renovadas = _renovar_licencas_empresa(
+                    base, cabecalhos,
+                    empresa_id=empresa_id or None,
+                    dias=dias,
+                    machine_id=machine_id or None,
+                )
+                response = {
+                    "sucesso": True,
+                    "dias": dias,
+                    "renovadas": renovadas,
+                    "aviso": None if renovadas else
+                    "Nenhuma licenca de instalacao encontrada para renovar (o cliente ainda nao ativou o computador?).",
+                }
+            except Exception as e:
+                response = {"sucesso": False, "erro": str(e), "renovadas": []}
+            self._json_response(response)
+            return
+
+        if api_path == "pix/status" and metodo == "GET":
+            # Situacao da conciliacao automatica do Pix (token + ultima rodada).
+            with _PIX_LOCK:
+                estado = dict(_PIX_ESTADO)
+            estado["token_configurado"] = bool(_mp_token())
+            estado["sucesso"] = True
+            self._json_response(estado)
+            return
+
+        if api_path == "pix/conferir" and metodo == "POST":
+            # Forca uma conferida agora (o laco em segundo plano faz o mesmo).
+            response = _conferir_pagamentos_pix()
             self._json_response(response)
             return
 
@@ -2907,6 +4226,10 @@ def main() -> int:
     ServidorPortal.api_host = args.api_host
     ServidorPortal.api_port = args.api_porta
     ServidorPortal.log_path = log_path
+
+    # Confirma sozinho o Pix pago no Mercado Pago e renova a licenca, sem
+    # depender de alguem abrir o app ou clicar no portal.
+    _iniciar_conciliacao_pix()
 
     servidor = ThreadingHTTPServer(("127.0.0.1", args.porta), ServidorPortal)
     servidor.daemon_threads = True

@@ -20,12 +20,20 @@ class HorariosPicoCard extends StatelessWidget {
   /// Chamado ao trocar entre valor e quantidade. Nulo esconde o seletor.
   final VoidCallback? onTrocarMetrica;
 
+  /// Ações do card (CSV/PDF). Nulo esconde.
+  final Widget? acao;
+
+  /// Filtro de data/hora do card. Nulo esconde.
+  final Widget? filtro;
+
   const HorariosPicoCard({
     super.key,
     required this.resumo,
     this.podeVerTotais = true,
     this.rotuloPeriodo = '',
     this.onTrocarMetrica,
+    this.acao,
+    this.filtro,
   });
 
   @override
@@ -73,6 +81,8 @@ class HorariosPicoCard extends StatelessWidget {
                     ),
                   ),
                 ),
+                if (filtro != null) filtro!,
+                if (acao != null) acao!,
               ],
             ),
             if (podeVerTotais && onTrocarMetrica != null) ...[

@@ -159,6 +159,88 @@ class NFCeBackendService extends NFCeServiceBase {
         retorno['success'] != false;
   }
 
+  /// Texto curto mostrado ao cliente quando a SEFAZ não responde.
+  static const String _mensagemSefazForaDoAr =
+      'SEFAZ FORA DO AR\n'
+      'A SEFAZ nao respondeu. A nota NAO foi transmitida.\n'
+      'Espere 5 a 10 minutos e tente de novo.';
+
+  /// Falha de rede até a SEFAZ (serviço fora do ar).
+  ///
+  /// O bridge marca `sem_conexao`. Quando o erro chega só como texto, os
+  /// sinais abaixo são os que o Python e o pyNFe escrevem.
+  bool _sefazForaDoAr(Object? valor) {
+    final texto = valor?.toString().toLowerCase() ?? '';
+    return texto.contains('sefaz fora do ar') ||
+        texto.contains('sem conexao com a sefaz') ||
+        texto.contains('httpsconnectionpool') ||
+        texto.contains('nameresolutionerror') ||
+        texto.contains('failed to resolve') ||
+        texto.contains('getaddrinfo') ||
+        texto.contains('timed out') ||
+        texto.contains('timeout') ||
+        texto.contains('max retries') ||
+        texto.contains('connection refused') ||
+        texto.contains('connection aborted');
+  }
+
+  /// Salva a nota na fila de contingência e devolve o registro local.
+  ///
+  /// Vale para bridge offline e para SEFAZ fora do ar: a venda continua e a
+  /// nota é retransmitida sozinha quando o serviço voltar.
+  Future<NFCe> _notaEmContingencia({
+    required Map<String, dynamic> payload,
+    required Empresa empresa,
+    required List<NFCeItem> nfceItens,
+    required double valorTotal,
+    required List<NFCePagamento> pagamentos,
+    required int? serie,
+    required String? cpfCnpjConsumidor,
+    required String? nomeConsumidor,
+    required String? vendaId,
+    required String? vendaNumero,
+  }) async {
+    final now = DateTime.now();
+    final numStr = vendaNumero ?? '0';
+
+    await NfceContingenciaService.instance.adicionarNaFila(
+      payload: payload,
+      empresaId: empresa.id,
+      empresaCnpj: empresa.cnpj ?? '',
+      numero: numStr,
+      valorTotal: valorTotal,
+      tentativaEm: now,
+    );
+
+    // Reservar o número para não ser pulado na próxima tentativa
+    final numInt = int.tryParse(numStr.replaceAll(RegExp(r'[^0-9]'), ''));
+    if (numInt != null && numInt > 0) {
+      await NfceContingenciaService.reservarNumero(empresa.id, numInt);
+    }
+
+    return NFCe(
+      id: now.millisecondsSinceEpoch.toString(),
+      numero: numStr,
+      serie: serie?.toString() ?? empresa.serieNFCe ?? '1',
+      chaveAcesso: null,
+      protocolo: null,
+      dataEmissao: now,
+      empresaId: empresa.id,
+      itens: nfceItens,
+      valorTotal: valorTotal,
+      cpfCnpjConsumidor: cpfCnpjConsumidor,
+      nomeConsumidor: nomeConsumidor,
+      pagamentos: pagamentos,
+      xmlEnviado: null,
+      qrCode: null,
+      status: 'contingencia',
+      vendaId: vendaId,
+      vendaNumero: vendaNumero,
+      createdAt: now,
+      updatedAt: now,
+    );
+  }
+
   /// Procura um número livre da série para a FRENTE depois de uma duplicidade.
   ///
   /// SALTO DIRETO: quando a SEFAZ identifica números ocupados (chave da rejeição
@@ -993,47 +1075,20 @@ class NFCeBackendService extends NFCeServiceBase {
       );
       // ─── MODO CONTINGÊNCIA ───────────────────────────────────────
       // Bridge offline: salvar na fila e retornar NFCe em contingência
-      final now = DateTime.now();
-      final numStr = vendaNumero ?? '0';
       debugPrint(
-        '>>> [Contingência] Bridge offline. Enfileirando nota $numStr...',
+        '>>> [Contingência] Bridge offline. Enfileirando nota ${vendaNumero ?? '0'}...',
       );
-
-      await NfceContingenciaService.instance.adicionarNaFila(
+      return _notaEmContingencia(
         payload: payload,
-        empresaId: empresa.id,
-        empresaCnpj: empresa.cnpj ?? '',
-        numero: numStr,
+        empresa: empresa,
+        nfceItens: nfceItens,
         valorTotal: valorTotal,
-        tentativaEm: now,
-      );
-
-      // Reservar o número para não ser pulado na próxima tentativa
-      final numInt = int.tryParse(numStr.replaceAll(RegExp(r'[^0-9]'), ''));
-      if (numInt != null && numInt > 0) {
-        await NfceContingenciaService.reservarNumero(empresa.id, numInt);
-      }
-
-      return NFCe(
-        id: now.millisecondsSinceEpoch.toString(),
-        numero: numStr,
-        serie: serie?.toString() ?? empresa.serieNFCe ?? '1',
-        chaveAcesso: null,
-        protocolo: null,
-        dataEmissao: now,
-        empresaId: empresa.id,
-        itens: nfceItens,
-        valorTotal: valorTotal,
+        pagamentos: pagamentos,
+        serie: serie,
         cpfCnpjConsumidor: cpfCnpjConsumidor,
         nomeConsumidor: nomeConsumidor,
-        pagamentos: pagamentos,
-        xmlEnviado: null,
-        qrCode: null,
-        status: 'contingencia',
         vendaId: vendaId,
         vendaNumero: vendaNumero,
-        createdAt: now,
-        updatedAt: now,
       );
     }
 
@@ -1046,58 +1101,29 @@ class NFCeBackendService extends NFCeServiceBase {
         detail = response.body;
       }
 
-      final detailLower = detail.toLowerCase();
-      final isNetworkError =
-          detailLower.contains('httpsconnectionpool') ||
-          detailLower.contains('nameresolutionerror') ||
-          detailLower.contains('failed to resolve') ||
-          detailLower.contains('getaddrinfo') ||
-          detailLower.contains('timeout') ||
-          detailLower.contains('connection refused') ||
-          detailLower.contains('connection aborted');
+      final isNetworkError = _sefazForaDoAr(detail);
+
+      if (isNetworkError && (modelo ?? 65) == 55) {
+        // NF-e (modelo 55) não entra em contingência: o cliente precisa ver
+        // que a SEFAZ está fora do ar, sem traceback do Python na tela.
+        throw Exception(_mensagemSefazForaDoAr);
+      }
 
       if (isNetworkError) {
-        final now = DateTime.now();
-        final numStr = vendaNumero ?? '0';
         debugPrint(
-          '>>> [Contingência] Erro de rede ou SEFAZ offline ($detail). Enfileirando nota $numStr...',
+          '>>> [Contingência] Erro de rede ou SEFAZ offline ($detail). Enfileirando nota ${vendaNumero ?? '0'}...',
         );
-
-        await NfceContingenciaService.instance.adicionarNaFila(
+        return _notaEmContingencia(
           payload: payload,
-          empresaId: empresa.id,
-          empresaCnpj: empresa.cnpj ?? '',
-          numero: numStr,
+          empresa: empresa,
+          nfceItens: nfceItens,
           valorTotal: valorTotal,
-          tentativaEm: now,
-        );
-
-        // Reservar o número para não ser pulado na próxima tentativa
-        final numInt = int.tryParse(numStr.replaceAll(RegExp(r'[^0-9]'), ''));
-        if (numInt != null && numInt > 0) {
-          await NfceContingenciaService.reservarNumero(empresa.id, numInt);
-        }
-
-        return NFCe(
-          id: now.millisecondsSinceEpoch.toString(),
-          numero: numStr,
-          serie: serie?.toString() ?? empresa.serieNFCe ?? '1',
-          chaveAcesso: null,
-          protocolo: null,
-          dataEmissao: now,
-          empresaId: empresa.id,
-          itens: nfceItens,
-          valorTotal: valorTotal,
+          pagamentos: pagamentos,
+          serie: serie,
           cpfCnpjConsumidor: cpfCnpjConsumidor,
           nomeConsumidor: nomeConsumidor,
-          pagamentos: pagamentos,
-          xmlEnviado: null,
-          qrCode: null,
-          status: 'contingencia',
           vendaId: vendaId,
           vendaNumero: vendaNumero,
-          createdAt: now,
-          updatedAt: now,
         );
       }
 
@@ -1137,6 +1163,28 @@ class NFCeBackendService extends NFCeServiceBase {
                   data['message'] ??
                   'Erro desconhecido')
               .toString();
+      // O bridge marca `sem_conexao` quando a SEFAZ não respondeu: isso não é
+      // rejeição da nota. O cliente tem que ver o aviso de SEFAZ fora do ar.
+      if (data['sem_conexao'] == true || _sefazForaDoAr(motivo)) {
+        if ((modelo ?? 65) == 55) {
+          throw Exception(_mensagemSefazForaDoAr);
+        }
+        debugPrint(
+          '>>> [Contingência] SEFAZ fora do ar. Enfileirando nota ${vendaNumero ?? '0'}...',
+        );
+        return _notaEmContingencia(
+          payload: payload,
+          empresa: empresa,
+          nfceItens: nfceItens,
+          valorTotal: valorTotal,
+          pagamentos: pagamentos,
+          serie: serie,
+          cpfCnpjConsumidor: cpfCnpjConsumidor,
+          nomeConsumidor: nomeConsumidor,
+          vendaId: vendaId,
+          vendaNumero: vendaNumero,
+        );
+      }
       if ((modelo ?? 65) != 55) {
         return _guardarRejeicaoComoPendente(
           payload: payload,

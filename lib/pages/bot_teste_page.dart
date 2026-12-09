@@ -1,9 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
-import 'package:shared_preferences/shared_preferences.dart';
 
+import '../services/bot_admin_service.dart';
 import '../theme.dart';
 import 'bot_perguntas_page.dart';
 
@@ -60,9 +61,8 @@ class _MensagemBot {
 }
 
 class _BotTestePageState extends State<BotTestePage> {
-  static const _prefUrl = 'bot_admin_url';
-  static const _prefToken = 'bot_admin_token';
-  static const _urlPadrao = 'http://127.0.0.1:8097';
+  static const _urlPadrao = BotAdminService.urlPadrao;
+  Timer? _debounceToken;
 
   final _urlController = TextEditingController(text: _urlPadrao);
   final _tokenController = TextEditingController();
@@ -89,6 +89,7 @@ class _BotTestePageState extends State<BotTestePage> {
 
   @override
   void dispose() {
+    _debounceToken?.cancel();
     _urlController.dispose();
     _tokenController.dispose();
     _textoController.dispose();
@@ -97,17 +98,32 @@ class _BotTestePageState extends State<BotTestePage> {
   }
 
   Future<void> _carregarPreferencias() async {
-    final prefs = await SharedPreferences.getInstance();
-    _urlController.text = prefs.getString(_prefUrl) ?? _urlPadrao;
-    _tokenController.text = prefs.getString(_prefToken) ?? '';
+    // O serviço lê o token das preferências e, se elas estiverem vazias, do
+    // banco local: update do app que troca a pasta das preferências não apaga
+    // mais o token (era o que obrigava a colar de novo toda vez).
+    final token = await BotAdminService.token();
+    final url = await BotAdminService.url();
     if (!mounted) return;
+    _urlController.text = url;
+    _tokenController.text = token;
     await _atualizarStatus();
   }
 
   Future<void> _salvarPreferencias() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_prefUrl, _urlController.text.trim());
-    await prefs.setString(_prefToken, _tokenController.text.trim());
+    await BotAdminService.salvarUrl(_urlController.text.trim());
+    await BotAdminService.salvarToken(_tokenController.text.trim());
+  }
+
+  /// Grava o token enquanto ele é digitado/colado.
+  ///
+  /// Antes, só o botão "Salvar" do diálogo de conexão gravava. Quem colava o
+  /// token e fechava o diálogo tocando fora perdia o valor — e a tela voltava a
+  /// pedir o token na próxima vez.
+  void _agendarSalvarToken() {
+    _debounceToken?.cancel();
+    _debounceToken = Timer(const Duration(milliseconds: 500), () async {
+      await _salvarPreferencias();
+    });
   }
 
   String get _baseUrl {
@@ -115,11 +131,13 @@ class _BotTestePageState extends State<BotTestePage> {
     return url.endsWith('/') ? url.substring(0, url.length - 1) : url;
   }
 
-  Map<String, String> get _headers => {
-        'Content-Type': 'application/json',
-        if (_tokenController.text.trim().isNotEmpty)
-          'x-bot-token': _tokenController.text.trim(),
-      };
+  Map<String, String> get _headers {
+    final token = BotAdminService.limparToken(_tokenController.text);
+    return {
+      'Content-Type': 'application/json',
+      if (token.isNotEmpty) 'x-bot-token': token,
+    };
+  }
 
   Future<void> _atualizarStatus() async {
     setState(() {
@@ -417,14 +435,15 @@ class _BotTestePageState extends State<BotTestePage> {
               '$empresa · $fatos dado(s) do cadastro no bot',
               style: const TextStyle(fontSize: 12),
             ),
-            if (_tokenController.text.trim().isEmpty)
-              Text(
-                'Sem token: só o status está sendo lido. Toque na engrenagem.',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: Theme.of(context).hintColor,
-                ),
+            Text(
+              BotAdminService.limparToken(_tokenController.text).isEmpty
+                  ? 'Sem token: só o status está sendo lido. Toque na engrenagem.'
+                  : 'Token salvo. Toque na engrenagem para trocar.',
+              style: TextStyle(
+                fontSize: 11,
+                color: Theme.of(context).hintColor,
               ),
+            ),
           ],
           const SizedBox(height: 10),
           Wrap(
@@ -619,6 +638,7 @@ class _BotTestePageState extends State<BotTestePage> {
             TextField(
               controller: _tokenController,
               obscureText: true,
+              onChanged: (_) => _agendarSalvarToken(),
               decoration: const InputDecoration(
                 labelText: 'Token',
                 helperText: 'BOT_ADMIN_TOKEN do .env da VM',
@@ -633,6 +653,10 @@ class _BotTestePageState extends State<BotTestePage> {
           ),
           FilledButton(
             onPressed: () async {
+              // Grava já sem espaços, sem aspas e sem "BOT_ADMIN_TOKEN=" —
+              // é assim que o token costuma vir colado do .env da VM.
+              _tokenController.text =
+                  BotAdminService.limparToken(_tokenController.text);
               await _salvarPreferencias();
               if (!context.mounted) return;
               Navigator.pop(context);

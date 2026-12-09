@@ -147,6 +147,81 @@ class _ContasPagarPageState extends State<ContasPagarPage> {
     return resultado;
   }
 
+  bool _gerandoContas = false;
+
+  /// Cria as contas a pagar das notas de entrada processadas que ficaram sem
+  /// título (notas feitas antes da geração automática existir).
+  ///
+  /// Primeiro faz a prévia (sem gravar) e mostra quantas notas e qual o valor.
+  /// Só grava depois do "Gerar". A rotina do serviço pula as notas que já têm
+  /// conta, então apertar duas vezes não duplica nada.
+  Future<void> _gerarContasDasNotasEntrada(DataService dataService) async {
+    if (_gerandoContas) return;
+    _gerandoContas = true;
+    try {
+      final previa = await dataService.gerarContasPagarFaltantesNotasEntrada(
+        simular: true,
+      );
+      if (!mounted) return;
+
+      final formatoMoeda = NumberFormat.currency(locale: 'pt_BR', symbol: 'R\$');
+      if (!previa.temAlgoAGerar) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '${previa.notasProcessadas} nota(s) de entrada processada(s), '
+              'todas já com conta a pagar.',
+            ),
+            backgroundColor: Colors.blueGrey,
+          ),
+        );
+        return;
+      }
+
+      final confirmar = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Gerar contas a pagar'),
+          content: Text(
+            '${previa.criadas} nota(s) de entrada processada(s) estão sem '
+            'conta a pagar.\n'
+            'Valor total: ${formatoMoeda.format(previa.valorTotal)}.\n\n'
+            'Vencimento: 30 dias depois da emissão de cada nota. '
+            'Ajuste no Financeiro se o boleto tiver outra data.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancelar'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.orange),
+              child: const Text('Gerar'),
+            ),
+          ],
+        ),
+      );
+      if (confirmar != true || !mounted) return;
+
+      final resultado = await dataService
+          .gerarContasPagarFaltantesNotasEntrada();
+      if (!mounted) return;
+      setState(() {});
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '${resultado.criadas} conta(s) a pagar gerada(s) - '
+            '${formatoMoeda.format(resultado.valorTotal)}',
+          ),
+          backgroundColor: Colors.green,
+        ),
+      );
+    } finally {
+      _gerandoContas = false;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final dataService = Provider.of<DataService>(context, listen: true);
@@ -182,6 +257,14 @@ class _ContasPagarPageState extends State<ContasPagarPage> {
               : null,
           actions: [
             const SyncStatusWidget(),
+            IconButton(
+              icon: const Icon(Icons.playlist_add_check),
+              color: Theme.of(context).colorScheme.onPrimary,
+              tooltip: 'Gerar contas das notas de entrada',
+              onPressed: _gerandoContas
+                  ? null
+                  : () => _gerarContasDasNotasEntrada(dataService),
+            ),
             IconButton(
               icon: Icon(
                 _mostrarBusca ? Icons.search_off : Icons.search,

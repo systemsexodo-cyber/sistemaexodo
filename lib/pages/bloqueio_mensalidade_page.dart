@@ -8,7 +8,9 @@ import 'package:sistema_exodo_novo/models/empresa.dart';
 import 'package:sistema_exodo_novo/services/auth_service.dart';
 import 'package:sistema_exodo_novo/services/data_service.dart';
 import 'package:sistema_exodo_novo/services/historico_mensalidade.dart';
+import 'package:sistema_exodo_novo/services/licenca_instalacao_service.dart';
 import 'package:sistema_exodo_novo/services/mercado_pago_mensalidade_service.dart';
+import 'package:sistema_exodo_novo/services/supabase_service.dart';
 import 'package:sistema_exodo_novo/pages/login_page.dart';
 import 'package:sistema_exodo_novo/pages/selecionar_empresa_page.dart';
 import 'package:sistema_exodo_novo/theme.dart';
@@ -41,6 +43,152 @@ class _BloqueioMensalidadePageState extends State<BloqueioMensalidadePage> {
   PixMensalidade? _pixMensalidade;
   String? _erroPix;
   Timer? _timerConfirmacaoPix;
+
+  /// Traz o "mês pago" da NUVEM antes de decidir o bloqueio.
+  ///
+  /// A liberação feita no portal (Dar OK) e o Pix confirmado em outra máquina
+  /// gravam em `empresas.configuracoes` na nuvem. A tela de bloqueio decidia
+  /// só pela cópia LOCAL, então o cliente continuava travado mesmo depois de
+  /// pagar/liberar. Aqui a nuvem é consultada e adotada quando está igual ou
+  /// à frente da cópia local (nunca volta atrás, para o backup local antigo
+  /// não bloquear de novo quem já pagou).
+  Future<bool> _atualizarMensalidadeDaNuvem() async {
+    final authService = Provider.of<AuthService>(context, listen: false);
+    final dataService = Provider.of<DataService>(context, listen: false);
+    final empresa = dataService.empresaAtual ?? authService.empresaAtual;
+    if (empresa == null) return false;
+    try {
+      final remota = await SupabaseService.instance.client
+          .from(SupabaseService.tableEmpresas)
+          .select('configuracoes')
+          .eq('id', empresa.id)
+          .maybeSingle()
+          .timeout(const Duration(seconds: 10));
+      if (remota == null) return false;
+      final bruto = remota['configuracoes'];
+      final configNuvem = bruto is Map
+          ? Map<String, dynamic>.from(bruto)
+          : <String, dynamic>{};
+      if (configNuvem.isEmpty) return false;
+
+      final local = Map<String, dynamic>.from(empresa.configuracoes ?? {});
+      final mesNuvem = (configNuvem['ultimo_mes_pago'] ?? '')
+          .toString()
+          .trim();
+      final mesLocal = (local['ultimo_mes_pago'] ?? '').toString().trim();
+      if (mesNuvem.isEmpty || mesNuvem.compareTo(mesLocal) < 0) return false;
+
+      final novas = Map<String, dynamic>.from(local);
+      for (final chave in const [
+        'ultimo_mes_pago',
+        'status_pagamento',
+        'bloqueado',
+        'data_cobranca',
+        'data_inicio',
+        'valor_mensalidade',
+        'historico_pagamentos',
+        'mercado_pago_payment_id',
+        'mercado_pago_pago_em',
+      ]) {
+        if (configNuvem.containsKey(chave)) novas[chave] = configNuvem[chave];
+      }
+      final atualizada = empresa.copyWith(configuracoes: novas);
+      await authService.atualizarEmpresa(atualizada);
+      dataService.setEmpresaAtual(atualizada);
+      await dataService.storage.salvarConfiguracoesMensalidadeLocal(
+        atualizada.id,
+        novas,
+      );
+      return true;
+    } catch (e) {
+      debugPrint('>>> [Bloqueio] Falha ao ler a mensalidade da nuvem: $e');
+      return false;
+    }
+  }
+
+  /// Grava o mês pago TAMBÉM na nuvem (não só no banco local).
+  ///
+  /// Sem isso o "Dar OK" do mestre e a confirmação do Pix valiam só para este
+  /// computador: o portal continuava vendo o mês em aberto e outra máquina da
+  /// mesma empresa seguia bloqueada. O mês já gravado na nuvem é preservado e
+  /// só as chaves de mensalidade são sobrescritas.
+  Future<void> _gravarMensalidadeNaNuvem(
+    Map<String, dynamic> configs,
+  ) async {
+    final authService = Provider.of<AuthService>(context, listen: false);
+    final dataService = Provider.of<DataService>(context, listen: false);
+    final empresa = dataService.empresaAtual ?? authService.empresaAtual;
+    if (empresa == null) return;
+    try {
+      final client = SupabaseService.instance.client;
+      final remota = await client
+          .from(SupabaseService.tableEmpresas)
+          .select('configuracoes')
+          .eq('id', empresa.id)
+          .maybeSingle()
+          .timeout(const Duration(seconds: 10));
+      final bruto = remota?['configuracoes'];
+      final novas = bruto is Map
+          ? Map<String, dynamic>.from(bruto)
+          : <String, dynamic>{};
+      for (final chave in const [
+        'ultimo_mes_pago',
+        'status_pagamento',
+        'bloqueado',
+        'data_cobranca',
+        'data_inicio',
+        'valor_mensalidade',
+        'historico_pagamentos',
+        'mercado_pago_payment_id',
+        'mercado_pago_pago_em',
+      ]) {
+        if (configs.containsKey(chave)) novas[chave] = configs[chave];
+      }
+      await client
+          .from(SupabaseService.tableEmpresas)
+          .update({
+            'configuracoes': novas,
+            'updated_at': DateTime.now().toUtc().toIso8601String(),
+          })
+          .eq('id', empresa.id)
+          .timeout(const Duration(seconds: 10));
+    } catch (e) {
+      debugPrint('>>> [Bloqueio] Falha ao gravar a mensalidade na nuvem: $e');
+    }
+  }
+
+  /// Ao abrir a tela, se a nuvem já liberou o mês, entra direto no sistema
+  /// (o cliente pagou pelo portal/Pix e não precisa tocar em nada).
+  Future<void> _liberarSeANuvemConfirmou() async {
+    final mudou = await _atualizarMensalidadeDaNuvem();
+    if (!mudou || !mounted) return;
+    final dataService = Provider.of<DataService>(context, listen: false);
+    final authService = Provider.of<AuthService>(context, listen: false);
+    final empresa = dataService.empresaAtual ?? authService.empresaAtual;
+    if (empresa == null) return;
+    final motivo = empresa.verificarMotivoBloqueio(
+      ultimaValidacaoOnline: dataService.ultimaValidacaoOnline,
+      ultimaDataExecucao: dataService.ultimaDataExecucao,
+    );
+    if (motivo != MotivoBloqueioEmpresa.nenhum) return;
+    // A licença do computador também se renova na nuvem ao confirmar o mês.
+    unawaited(LicencaInstalacaoService.liberarPelaMaquina());
+    await dataService.resetarSimulacoesLicenca();
+    if (!mounted) return;
+    Navigator.pushAndRemoveUntil(
+      context,
+      MaterialPageRoute(builder: (context) => const SelecionarEmpresaPage()),
+      (route) => false,
+    );
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(_liberarSeANuvemConfirmou());
+    });
+  }
 
   void _copiarPixCopiaCola() {
     final codigo = _pixMensalidade?.codigoCopiaCola;
@@ -258,6 +406,9 @@ class _BloqueioMensalidadePageState extends State<BloqueioMensalidadePage> {
       );
       await dataService.resetarSimulacoesLicenca();
       authService.notificarMudancas();
+      // Persiste o pagamento na nuvem e renova a licença desta máquina lá.
+      await _gravarMensalidadeNaNuvem(configs);
+      unawaited(LicencaInstalacaoService.liberarPelaMaquina());
       if (!mounted) return;
       _timerConfirmacaoPix?.cancel();
       Navigator.pushAndRemoveUntil(
@@ -348,6 +499,10 @@ class _BloqueioMensalidadePageState extends State<BloqueioMensalidadePage> {
         );
         await dataService.resetarSimulacoesLicenca();
         authService.notificarMudancas();
+        // O "Dar OK" do mestre vale para a empresa inteira: grava na nuvem e
+        // renova a licença deste computador.
+        unawaited(_gravarMensalidadeNaNuvem(novasConfigs));
+        unawaited(LicencaInstalacaoService.liberarPelaMaquina());
 
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -402,6 +557,10 @@ class _BloqueioMensalidadePageState extends State<BloqueioMensalidadePage> {
       await dataService.resetarSimulacoesLicenca();
       await dataService.recarregarDados(modoLeve: false);
 
+      // A nuvem manda: se o portal (ou o Pix em outra máquina) já liberou o
+      // mês, a cópia local é atualizada antes de decidir o bloqueio.
+      await _atualizarMensalidadeDaNuvem();
+
       // Força recarga no AuthService se necessário
       if (authService.empresaAtual != null) {
         await authService.recarregarEmpresaAtual();
@@ -415,6 +574,9 @@ class _BloqueioMensalidadePageState extends State<BloqueioMensalidadePage> {
         );
         if (motivoAtual == MotivoBloqueioEmpresa.nenhum) {
           _timerConfirmacaoPix?.cancel();
+          // Mensalidade confirmada: renova também a licença do computador na
+          // nuvem, mesmo que o app estivesse fechado na hora do pagamento.
+          unawaited(LicencaInstalacaoService.liberarPelaMaquina());
           Navigator.pushAndRemoveUntil(
             context,
             MaterialPageRoute(

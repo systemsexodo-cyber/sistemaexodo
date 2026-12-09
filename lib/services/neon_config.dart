@@ -159,11 +159,13 @@ class NeonConfig {
   /// local × nuvem precisam). Vazio quando o `.env.neon` não tem a string de
   /// conexão.
   ///
-  /// A conexão DIRETA (unpooled) vem primeiro: é ela que aceita `pg_dump`,
-  /// migração e comandos de sessão. A pooled é o segundo caminho.
+  /// A conexão POOLED (DATABASE_URL) vem primeiro: ela resolve em IPv4 na
+  /// maioria dos PCs e serve para a conferência. A unpooled (DATABASE_URL_UNPOOLED)
+  /// só é tentada como segunda opção, porque em alguns `.env` ela aponta para
+  /// o host direto (db.REF.supabase.co, IPv6) que nao resolve.
   static ({String host, int porta, String banco, String usuario, String senha})
       get postgresNuvem {
-    for (final url in [databaseUrlUnpooled, databaseUrl]) {
+    for (final url in [databaseUrl, databaseUrlUnpooled]) {
       final texto = url.trim();
       if (texto.isEmpty) continue;
       try {

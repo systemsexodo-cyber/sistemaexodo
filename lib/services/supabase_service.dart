@@ -35,6 +35,7 @@ import 'neon_client.dart';
 import 'neon_config.dart';
 import 'neon_service.dart';
 import 'neon_storage.dart';
+import 'config_mensalidade.dart';
 
 /// Serviço para sincronizar todos os dados com a nuvem (Postgres do Neon).
 ///
@@ -797,8 +798,41 @@ class SupabaseService {
       for (final item in lista) {
         _carimbarUpdatedAt(table, item, colunasReais: colunas);
       }
-      final query = _client.from(table).upsert(lista, onConflict: onConflict);
-      await query.timeout(const Duration(seconds: 60));
+      // 🛡️ REDE DE SEGURANÇA CONTRA PGRST204.
+      //
+      // O filtro acima só funciona quando a lista de colunas reais foi
+      // detectada (Postgres direto ou OpenAPI). Sem ela — típico do "Restaurar
+      // Nuvem" quando o servidor está ocupado — o PostgREST recusa o lote
+      // inteiro com "Could not find the 'xxx' column of 'tabela'" e NADA era
+      // enviado. Aqui a coluna citada no erro é removida do lote e o upsert é
+      // repetido, uma coluna por vez, até o registro passar.
+      var linhas = lista;
+      const maxTentativas = 25;
+      for (var tentativa = 1; ; tentativa++) {
+        try {
+          await _client
+              .from(table)
+              .upsert(linhas, onConflict: onConflict)
+              .timeout(const Duration(seconds: 60));
+          break;
+        } catch (e) {
+          final coluna = _colunaFaltantePgrst(e);
+          if (coluna == null ||
+              tentativa >= maxTentativas ||
+              !linhas.any((m) => m.containsKey(coluna))) {
+            rethrow;
+          }
+          linhas = linhas
+              .map(
+                (m) => Map<String, dynamic>.from(m)..remove(coluna),
+              )
+              .toList();
+          debugPrint(
+            '>>> [Supabase] 🔧 Coluna "$coluna" não existe em $table na '
+            'nuvem; removida e reenviando (tentativa $tentativa).',
+          );
+        }
+      }
       debugPrint(
         '>>> [Supabase] ✅ upsertBatch: ${data.length} itens em $table',
       );
@@ -1273,6 +1307,59 @@ class SupabaseService {
     return m;
   }
 
+  /// Impede que o mes pago ande para tras na nuvem.
+  ///
+  /// Cada computador guarda a propria copia de `configuracoes` e sobe o blob
+  /// inteiro nas sincronizacoes. Sem esta protecao, um PC ainda com
+  /// `ultimo_mes_pago` antigo desfazia na nuvem o OK/Pix feito em outro PC — e
+  /// todas as maquinas voltavam a pedir pagamento. Antes de gravar, compara o
+  /// mes pago do que esta subindo com o da nuvem e mantem o mais novo.
+  Future<Map<String, dynamic>> _protegerMensalidadeNaNuvem(
+    Map<String, dynamic> data,
+  ) async {
+    if (!isAvailable || servidorIndisponivel) return data;
+    final id = data['id']?.toString().trim() ?? '';
+    if (id.isEmpty) return data;
+
+    final bruto = data['configuracoes'];
+    Map<String, dynamic>? configLocal;
+    if (bruto is Map) {
+      configLocal = Map<String, dynamic>.from(bruto);
+    } else if (bruto is String && bruto.trim().isNotEmpty) {
+      try {
+        final decodificado = jsonDecode(bruto);
+        if (decodificado is Map) {
+          configLocal = Map<String, dynamic>.from(decodificado);
+        }
+      } catch (_) {
+        // Configuracoes ilegiveis: segue o caminho normal de gravacao.
+      }
+    }
+    if (configLocal == null) return data;
+
+    try {
+      final remota = await _client
+          .from(tableEmpresas)
+          .select('configuracoes')
+          .eq('id', id)
+          .maybeSingle()
+          .timeout(const Duration(seconds: 6));
+      final brutoRemoto = remota?['configuracoes'];
+      if (brutoRemoto is! Map) return data;
+      final mesclado = ConfigMensalidade.proteger(
+        local: configLocal,
+        nuvem: Map<String, dynamic>.from(brutoRemoto),
+      );
+      return {...data, 'configuracoes': mesclado};
+    } catch (e) {
+      debugPrint(
+        '>>> [Supabase] Aviso: nao deu para comparar a mensalidade antes de '
+        'gravar ($e). Subindo a copia local.',
+      );
+      return data;
+    }
+  }
+
   /// Realiza upsert (insert or update) de um item em uma tabela
   Future<void> upsert(String table, Map<String, dynamic> data) async {
     try {
@@ -1315,6 +1402,11 @@ class SupabaseService {
             '>>> [Supabase] 🔧 Colunas descartadas em $table: ${descartadas.join(', ')}',
           );
         }
+      }
+
+      // Empresas: o mês pago mais novo (este ou o da nuvem) é o que fica.
+      if (table == tableEmpresas) {
+        dataToUpsert = await _protegerMensalidadeNaNuvem(dataToUpsert);
       }
 
       // Toda escrita é uma VERSÃO NOVA. Sem este carimbo, uma alteração
@@ -2016,6 +2108,13 @@ class SupabaseService {
         enrichedData = enrichedData
             .map((m) => m..removeWhere((k, _) => !colunas.contains(k)))
             .toList();
+
+        // O mês pago mais novo (este ou o da nuvem) é o que fica.
+        final comProtecao = <Map<String, dynamic>>[];
+        for (final item in enrichedData) {
+          comProtecao.add(await _protegerMensalidadeNaNuvem(item));
+        }
+        enrichedData = comProtecao;
       }
 
       // Mesmo carimbo do upsert individual: o lote pode estar atualizando só
@@ -2124,6 +2223,27 @@ class SupabaseService {
     final parsed = DateTime.tryParse(val);
     if (parsed == null) return null;
     return parsed.toUtc().toIso8601String();
+  }
+
+  /// Extrai a coluna citada no erro PGRST204 do PostgREST
+  /// ("Could not find the 'dias_semana_loja' column of 'produtos' in the schema
+  /// cache"). Devolve null quando o erro é de outro tipo.
+  @visibleForTesting
+  static String? colunaFaltantePgrst(Object erro) => _colunaFaltantePgrst(erro);
+
+  static String? _colunaFaltantePgrst(Object erro) {
+    final texto = erro.toString();
+    final naoExiste =
+        texto.contains('PGRST204') ||
+        texto.contains('Could not find the') ||
+        texto.contains('could not find the');
+    if (!naoExiste) return null;
+    // Aceita tanto 'coluna' (PostgREST/Neon) quanto "coluna" (Supabase).
+    final match = RegExp(
+      "Could not find the [\'\"]([^\'\"]+)[\'\"] column",
+      caseSensitive: false,
+    ).firstMatch(texto);
+    return match?.group(1);
   }
 
   Map<String, dynamic> _toSafeMap(Map<String, dynamic> map) {
@@ -2850,6 +2970,7 @@ class SupabaseService {
           observacoes TEXT DEFAULT '', servicos JSONB DEFAULT '[]'::jsonb,
           pagamentos JSONB DEFAULT '[]'::jsonb,
           materiais_consumidos JSONB DEFAULT '[]'::jsonb,
+          nfse JSONB,
           created_at TIMESTAMPTZ DEFAULT NOW(), updated_at TIMESTAMPTZ DEFAULT NOW()
         );
         CREATE INDEX IF NOT EXISTS idx_servicos_realizados_empresa ON public.servicos_realizados(empresa_id);

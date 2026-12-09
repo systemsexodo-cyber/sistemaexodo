@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/supabase_service.dart';
+import '../utils/item_impressao.dart';
 import '../models/nfce.dart';
 import '../models/empresa.dart';
 import '../services/impressao_service.dart';
@@ -939,48 +940,60 @@ class DANFEService {
   static pw.Widget _buildItens(NFCe nfce, double escala) {
     return pw.Column(
       children: nfce.itens.map((item) {
-        return pw.Column(
-          crossAxisAlignment: pw.CrossAxisAlignment.start,
-          children: [
-            pw.Text(
-              '${item.codigo} ${item.descricao}',
-              style: pw.TextStyle(fontSize: 6.5 * escala),
-            ),
-            pw.Row(
-              children: [
-                pw.Expanded(flex: 3, child: pw.SizedBox()),
-                pw.Expanded(
-                  child: pw.Text(
-                    item.quantidade.toStringAsFixed(2),
-                    style: pw.TextStyle(fontSize: 5.5 * escala),
-                    textAlign: pw.TextAlign.center,
-                  ),
+        // Lançamentos "Diversos" saem no cupom só com a descrição digitada:
+        // sem o código DIV-xxxx/9999 (gerado pelo próprio sistema) e sem o
+        // prefixo "Diversos" que o PDV usa para agrupar essas linhas.
+        final textoItem = ItemImpressao.descricao(
+          item.descricao,
+          codigo: item.codigo,
+          incluirCodigo: true,
+        );
+        // Descrição e valores na MESMA linha: antes a descrição saía numa
+        // linha solta acima dos números e o item ficava fora de esquadro
+        // com o cabeçalho CÓDIGO / DESCRIÇÃO / QTD / UN / V.UN / V.TOT.
+        return pw.Padding(
+          padding: const pw.EdgeInsets.symmetric(vertical: 1),
+          child: pw.Row(
+            crossAxisAlignment: pw.CrossAxisAlignment.start,
+            children: [
+              pw.Expanded(
+                flex: 3,
+                child: pw.Text(
+                  textoItem,
+                  style: pw.TextStyle(fontSize: 6.5 * escala),
                 ),
-                pw.Expanded(
-                  child: pw.Text(
-                    item.unidade,
-                    style: pw.TextStyle(fontSize: 5.5 * escala),
-                    textAlign: pw.TextAlign.center,
-                  ),
+              ),
+              pw.Expanded(
+                child: pw.Text(
+                  item.quantidade.toStringAsFixed(2),
+                  style: pw.TextStyle(fontSize: 5.5 * escala),
+                  textAlign: pw.TextAlign.center,
                 ),
-                pw.Expanded(
-                  child: pw.Text(
-                    item.valorUnitario.toStringAsFixed(2),
-                    style: pw.TextStyle(fontSize: 5.5 * escala),
-                    textAlign: pw.TextAlign.right,
-                  ),
+              ),
+              pw.Expanded(
+                child: pw.Text(
+                  item.unidade,
+                  style: pw.TextStyle(fontSize: 5.5 * escala),
+                  textAlign: pw.TextAlign.center,
                 ),
-                pw.Expanded(
-                  flex: 2,
-                  child: pw.Text(
-                    item.valorTotal.toStringAsFixed(2),
-                    style: pw.TextStyle(fontSize: 6.5 * escala),
-                    textAlign: pw.TextAlign.right,
-                  ),
+              ),
+              pw.Expanded(
+                child: pw.Text(
+                  item.valorUnitario.toStringAsFixed(2),
+                  style: pw.TextStyle(fontSize: 5.5 * escala),
+                  textAlign: pw.TextAlign.right,
                 ),
-              ],
-            ),
-          ],
+              ),
+              pw.Expanded(
+                flex: 2,
+                child: pw.Text(
+                  item.valorTotal.toStringAsFixed(2),
+                  style: pw.TextStyle(fontSize: 6.5 * escala),
+                  textAlign: pw.TextAlign.right,
+                ),
+              ),
+            ],
+          ),
         );
       }).toList(),
     );

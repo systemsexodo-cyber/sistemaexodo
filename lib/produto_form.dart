@@ -1065,16 +1065,20 @@ class _ProdutoServicoFormState extends State<ProdutoServicoForm> with SingleTick
   }
 
   void _salvarProduto() {
-    // Verificar se já existe produto com o mesmo código
+    // Verificar se já existe produto com o mesmo código (comparação sem
+    // espaços e sem diferenciar maiúsculas/minúsculas).
     final service = Provider.of<DataService>(
       context,
       listen: false,
     );
-    final codigoJaExiste = service.produtos.any(
-      (p) =>
-          p.codigo == _codigo &&
-          p.id != (widget.item?.id ?? ''),
-    );
+    final codigoNovo = _codigo.trim().toLowerCase();
+    final idAtual = widget.item?.id ?? '';
+    final codigoJaExiste = codigoNovo.isNotEmpty &&
+        service.produtos.any(
+          (p) =>
+              p.id != idAtual &&
+              (p.codigo ?? '').trim().toLowerCase() == codigoNovo,
+        );
 
     if (codigoJaExiste) {
       ScaffoldMessenger.of(context).showSnackBar(

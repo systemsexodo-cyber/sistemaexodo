@@ -3609,8 +3609,11 @@ class _EmissaoManualPageState extends State<_EmissaoManualPage>
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
-                '⚠️ Nota Nº ${nfceFinal.numero} ficou ${nfceFinal.status?.toUpperCase()}. '
-                'Ela está salva no histórico e será reenviada automaticamente.',
+                nfceFinal.status == 'contingencia'
+                    ? '⚠️ SEFAZ FORA DO AR — Nota Nº ${nfceFinal.numero} foi salva em '
+                          'contingência e será transmitida automaticamente quando a SEFAZ voltar.'
+                    : '⚠️ Nota Nº ${nfceFinal.numero} ficou ${nfceFinal.status?.toUpperCase()}. '
+                          'Ela está salva no histórico e será reenviada automaticamente.',
               ),
               backgroundColor: Colors.orange,
               duration: const Duration(seconds: 8),
@@ -3673,6 +3676,10 @@ class _EmissaoManualPageState extends State<_EmissaoManualPage>
         );
       }
     } catch (e) {
+      final msgErro = e.toString().replaceAll('Exception:', '').trim();
+      // SEFAZ fora do ar não é rejeição da nota: o cliente precisa ver o aviso
+      // certo e a nota fica PENDENTE para reenvio (não "rejeitada").
+      final sefazForaDoAr = msgErro.toLowerCase().contains('sefaz fora do ar');
       // A nota já iniciada fica registrada no histórico: marca como REJEITADA
       // (o registro pendente criado ao iniciar nunca se perde)
       // Só marca como 'rejeitada' se a SEFAZ de fato NÃO autorizou
@@ -3681,7 +3688,7 @@ class _EmissaoManualPageState extends State<_EmissaoManualPage>
           if (nfcePendente != null) {
             await widget.dataService.atualizarNFCe(
               nfcePendente!.copyWith(
-                status: 'rejeitada',
+                status: sefazForaDoAr ? 'pendente' : 'rejeitada',
                 updatedAt: DateTime.now(),
               ),
             );
@@ -3699,8 +3706,18 @@ class _EmissaoManualPageState extends State<_EmissaoManualPage>
           context: context,
           builder: (ctx) => AlertDialog(
             backgroundColor: const Color(0xFF1E1E2E),
-            title: const Row(children: [Icon(Icons.error_outline, color: Colors.redAccent), SizedBox(width: 8), Text('Falha na Emissão', style: TextStyle(color: Colors.white))]),
-            content: SelectableText(e.toString().replaceAll('Exception:', '').trim(), style: const TextStyle(color: Colors.white70, height: 1.5)),
+            title: Row(children: [
+              Icon(
+                sefazForaDoAr ? Icons.cloud_off : Icons.error_outline,
+                color: sefazForaDoAr ? Colors.orangeAccent : Colors.redAccent,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                sefazForaDoAr ? 'SEFAZ FORA DO AR' : 'Falha na Emissão',
+                style: const TextStyle(color: Colors.white),
+              ),
+            ]),
+            content: SelectableText(msgErro, style: const TextStyle(color: Colors.white70, height: 1.5)),
             actions: [ElevatedButton(onPressed: () => Navigator.pop(ctx), child: const Text('Entendido'))],
           ),
         );

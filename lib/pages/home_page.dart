@@ -55,6 +55,7 @@ import 'gerenciar_usuarios_page.dart';
 import 'trocas_devolucoes_page.dart';
 import 'configuracoes_agenda_page.dart';
 import 'whatsapp_gerenciamento_page.dart';
+import 'integracoes_page.dart';
 import '../services/data_service.dart';
 import '../services/theme_service.dart';
 import '../widgets/sync_status_widget.dart';
@@ -263,12 +264,14 @@ class _HomePageState extends State<HomePage> {
       },
       {
         'id': 'cozinha',
-        'title': 'Cozinha e Bar',
-        'subtitle': 'Pedidos',
+        // Sem trava de tela/permissão de propósito: é o MESMO atalho que a barra
+        // do PDV já oferece ("Cozinha / Preparos"). Com as travas, a empresa
+        // sem a tela 'cozinha_bar' na licença (ou usuário sem cozinha.visualizar)
+        // ficava sem o botão na Home, embora o PDV abrisse a tela normalmente.
+        'title': 'Cozinha / Preparos',
+        'subtitle': 'Cozinha e Bar',
         'icon': Icons.restaurant,
         'color': const Color(0xFFFF5722),
-        'tela': TelaSistema.cozinhaBar,
-        'permissao': TipoPermissao.cozinhaVisualizar,
         'page': (BuildContext context) => const CozinhaBarPage(),
       },
       {
@@ -307,6 +310,14 @@ class _HomePageState extends State<HomePage> {
         'icon': Icons.chat_bubble_outline,
         'color': const Color(0xFF25D366),
         'page': (BuildContext context) => const WhatsAppGerenciamentoPage(),
+      },
+      {
+        'id': 'integracoes',
+        'title': 'Integrações',
+        'subtitle': 'iFood em breve',
+        'icon': Icons.extension_outlined,
+        'color': const Color(0xFFEA1D2C),
+        'page': (BuildContext context) => const IntegracoesPage(),
       },
       {
         'id': 'nfe',
@@ -2011,6 +2022,11 @@ class _HomePageState extends State<HomePage> {
       case 'whatsapp':
         page = const WhatsAppGerenciamentoPage();
         urlPath = '/whatsapp';
+        break;
+      case 'integracoes':
+      case 'ifood':
+        page = const IntegracoesPage();
+        urlPath = '/integracoes';
         break;
       case 'central-nuvem':
       case 'central_nuvem':

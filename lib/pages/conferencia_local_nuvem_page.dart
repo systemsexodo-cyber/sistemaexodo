@@ -48,6 +48,7 @@ class _ConferenciaLocalNuvemPageState extends State<ConferenciaLocalNuvemPage> {
   bool _somenteDiferencas = true;
   bool _ocultarTelemetria = true;
   bool _sincronizando = false;
+  bool _equalizando = false;
   String _mensagemProgresso = '';
   String? _erroFatal;
   ResultadoConferencia? _resultado;
@@ -150,6 +151,74 @@ class _ConferenciaLocalNuvemPageState extends State<ConferenciaLocalNuvemPage> {
         });
       }
     }
+  }
+
+  Future<void> _equalizarSchemas({bool simular = false}) async {
+    if (!simular &&
+        !await _confirmarEqualizacao()) {
+      return;
+    }
+    setState(() {
+      _equalizando = true;
+      _mensagemProgresso = simular ? 'Simulando...' : 'Equalizando schemas...';
+    });
+    try {
+      final (ok, msg, total) =
+          await ConferenciaNuvemService.instance.equalizarSchemas(
+        simular: simular,
+        onProgress: (m) {
+          if (mounted) setState(() => _mensagemProgresso = m);
+        },
+      );
+      if (!mounted) return;
+      await _mostrarResultado(ok, msg);
+      if (!mounted) return;
+      if (!simular) await _conferir();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('❌ Erro: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _equalizando = false;
+          _mensagemProgresso = '';
+        });
+      }
+    }
+  }
+
+  Future<bool> _confirmarEqualizacao() async {
+    return await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            backgroundColor: _card,
+            title: const Text('Equalizar schemas?',
+                style: TextStyle(color: Colors.white)),
+            content: const Text(
+              'Vai adicionar, em cada banco, as colunas que existem só do '
+              'outro lado (ADD COLUMN IF NOT EXISTS). Não remove nem altera '
+              'colunas existentes.',
+              style: TextStyle(color: Colors.white70),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: const Text('Cancelar'),
+              ),
+              ElevatedButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.tealAccent),
+                child: const Text('Equalizar',
+                    style: TextStyle(color: Colors.black)),
+              ),
+            ],
+          ),
+        ) ??
+        false;
   }
 
   /// Restaura no banco LOCAL as empresas que existem na nuvem e não existem
@@ -428,6 +497,21 @@ class _ConferenciaLocalNuvemPageState extends State<ConferenciaLocalNuvemPage> {
             onPressed: (_resultado == null || _carregando || _sincronizando)
                 ? null
                 : _sincronizar,
+          ),
+          IconButton(
+            tooltip: 'Equalizar schemas (colunas) entre local e nuvem',
+            icon: const Icon(Icons.table_chart_outlined,
+                color: Colors.tealAccent),
+            onPressed: (_carregando || _sincronizando || _equalizando)
+                ? null
+                : () => _equalizarSchemas(),
+          ),
+          IconButton(
+            tooltip: 'Simular equalização de schemas',
+            icon: const Icon(Icons.science_outlined, color: Colors.purpleAccent),
+            onPressed: (_carregando || _sincronizando || _equalizando)
+                ? null
+                : () => _equalizarSchemas(simular: true),
           ),
           IconButton(
             tooltip: 'Conferir de novo',

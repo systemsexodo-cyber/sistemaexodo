@@ -124,6 +124,38 @@ goto espera_portal
 :portal_pronto
 call :log "Portal ok (http://127.0.0.1:%PORTA_PORTAL% -> build\web + /rest/v1)."
 
+REM --- 3c2) Central da Nuvem (8091) -----------------------------------------
+REM O /central-nuvem vem do monitor em supabase-local. Este .bat nao o
+REM iniciava, entao depois de um reboot o Funnel apontava para uma porta
+REM morta (HTTP 502). A pasta ja morou em F: e hoje esta em D: — por isso as
+REM tres letras sao tentadas.
+call :log "Verificando a Central na porta 8091..."
+powershell -NoProfile -Command "try { (New-Object System.Net.Sockets.TcpClient('127.0.0.1',8091)).Close(); exit 0 } catch { exit 1 }" >nul 2>&1
+if not errorlevel 1 goto central_pronto
+set "CENTRAL="
+if exist "D:\supabase-local\monitor_portal_nuvem.py" set "CENTRAL=D:\supabase-local\monitor_portal_nuvem.py"
+if not defined CENTRAL if exist "F:\supabase-local\monitor_portal_nuvem.py" set "CENTRAL=F:\supabase-local\monitor_portal_nuvem.py"
+if not defined CENTRAL if exist "C:\supabase-local\monitor_portal_nuvem.py" set "CENTRAL=C:\supabase-local\monitor_portal_nuvem.py"
+if defined CENTRAL goto central_subir
+call :log "AVISO: monitor da Central nao encontrado (D:/F:/C:\supabase-local) - /central-nuvem fica fora do ar."
+goto central_pronto
+:central_subir
+call :log "Central nao esta rodando - subindo em segundo plano..."
+start "" pythonw "%CENTRAL%"
+set /a TENT=0
+:espera_central
+powershell -NoProfile -Command "try { (New-Object System.Net.Sockets.TcpClient('127.0.0.1',8091)).Close(); exit 0 } catch { exit 1 }" >nul 2>&1
+if not errorlevel 1 goto central_pronto
+set /a TENT+=1
+if %TENT% geq 15 (
+  call :log "ERRO: a Central nao respondeu na porta 8091 em 30s."
+  goto central_pronto
+)
+timeout /t 2 /nobreak >nul
+goto espera_central
+:central_pronto
+call :log "Central ok (http://127.0.0.1:8091 -> /central-nuvem)."
+
 REM --- 3d) Funnel HTTPS: site e API no mesmo host --------------------------
 call :log "Aplicando o Funnel HTTPS para o portal (mesma origem da API)..."
 "%TAILSCALE%" funnel --bg http://127.0.0.1:%PORTA_PORTAL% >> "%LOG%" 2>&1

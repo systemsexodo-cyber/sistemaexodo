@@ -5,6 +5,7 @@ import 'dart:io';
 import '../services/data_service.dart';
 import '../services/codigo_service.dart';
 import '../models/pedido.dart';
+import '../models/empresa.dart';
 import '../models/cliente.dart';
 import '../models/pet.dart';
 import '../models/servico.dart';
@@ -604,6 +605,19 @@ class _LancarServicoPageState extends State<LancarServicoPage> {
       final idServico = widget.servicoExistente?.id ??
           DateTime.now().millisecondsSinceEpoch.toString();
 
+      // Orçamento novo já nasce com o prazo padrão configurado no perfil da
+      // empresa (Configurações → Orçamentos). Reedições mantêm o prazo salvo.
+      final bool viraOrcamento = comoOrcamento ||
+          _statusPedido == ServicoRealizado.statusOrcamento;
+      final int diasValidade =
+          dataService.empresaAtual?.orcamentoValidadeDias ??
+              Empresa.orcamentoValidadeDiasPadrao;
+      final DateTime? validadeOrcamentoFinal =
+          widget.servicoExistente?.validadeOrcamento ??
+              (viraOrcamento && diasValidade > 0
+                  ? DateTime.now().add(Duration(days: diasValidade))
+                  : null);
+
       var servico = ServicoRealizado(
         id: idServico,
         numero: _numeroPedido,
@@ -633,7 +647,7 @@ class _LancarServicoPageState extends State<LancarServicoPage> {
         dataOrcamento: comoOrcamento
             ? DateTime.now()
             : widget.servicoExistente?.dataOrcamento,
-        validadeOrcamento: widget.servicoExistente?.validadeOrcamento,
+        validadeOrcamento: validadeOrcamentoFinal,
         dataConclusao: widget.servicoExistente?.dataConclusao,
         createdAt: widget.servicoExistente?.createdAt ?? DateTime.now(),
         updatedAt: DateTime.now(),

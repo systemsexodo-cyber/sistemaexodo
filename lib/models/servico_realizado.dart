@@ -388,6 +388,7 @@ class ServicoRealizado {
       servicos: servicos,
       pagamentos: pagamentos,
       materiaisConsumidos: materiaisConsumidos,
+      validadeOrcamento: validadeOrcamento,
       createdAt: createdAt,
       updatedAt: updatedAt,
     );

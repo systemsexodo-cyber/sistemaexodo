@@ -71,7 +71,8 @@ services:
       start_period: 90s
 
   # Atendente virtual: recebe o webhook MESSAGES_UPSERT da Evolution e responde
-  # usando o Ollama que roda na maquina Windows (10.0.2.2 = loopback do host no NAT).
+  # usando o Ollama que roda na propria VM (container `exodo_ollama`, projeto
+  # ~/ollama, na rede evolution-net). Ver deploy/ollama/README.md.
   # Nao e publicado no host: so a rede interna fala com ele.
   bot:
     build: ./bot
@@ -81,7 +82,7 @@ services:
       api:
         condition: service_started
     environment:
-      OLLAMA_URL: ${BOT_OLLAMA_URL:-http://10.0.2.2:11434}
+      OLLAMA_URL: ${BOT_OLLAMA_URL:-http://ollama:11434}
       BOT_MODEL: ${BOT_MODEL:-eobicho}
       EVOLUTION_URL: http://api:8080
       # Obrigatorio: cada empresa usa a sua instancia (o bot nao sobe sem isso).
@@ -117,6 +118,14 @@ services:
       # Idade maxima (min) para responder. A Evolution reenvia historico ao
       # reconectar; acima disso a mensagem e ignorada. 0 desliga o corte.
       BOT_MAX_IDADE_MIN: ${BOT_MAX_IDADE_MIN:-10}
+      # Protecao contra loop bot<->bot: teto de respostas ao mesmo contato numa
+      # janela curta e teto global de envios por minuto. Estourou = pausa.
+      BOT_LOOP_MAX_RESPOSTAS: ${BOT_LOOP_MAX_RESPOSTAS:-3}
+      BOT_LOOP_JANELA_S: ${BOT_LOOP_JANELA_S:-120}
+      BOT_LOOP_MUTE_MIN: ${BOT_LOOP_MUTE_MIN:-120}
+      BOT_LOOP_REPETIDO_MAX: ${BOT_LOOP_REPETIDO_MAX:-3}
+      BOT_MAX_ENVIOS_MINUTO: ${BOT_MAX_ENVIOS_MINUTO:-12}
+      BOT_PAUSA_LOOP_MIN: ${BOT_PAUSA_LOOP_MIN:-10}
       # Token das rotas de teste/pausa usadas pelo app (/chat, /admin/*).
       BOT_ADMIN_TOKEN: ${BOT_ADMIN_TOKEN:-}
       # Consulta de pedidos (somente leitura) no banco da loja. Vazio = o bot nao
@@ -129,6 +138,18 @@ services:
       BOT_EMPRESA_ID: ${BOT_EMPRESA_ID:-}
       BOT_CATALOGO_MAX: ${BOT_CATALOGO_MAX:-10}
       BOT_CATALOGO_TTL: ${BOT_CATALOGO_TTL:-300}
+      # 1 = respeita o estoque do sistema (marca "em falta" e nao vende zerado).
+      # 0 = loja sem controle de estoque: o bot nunca fala de falta e vende normal.
+      BOT_USAR_ESTOQUE: ${BOT_USAR_ESTOQUE:-1}
+      # Venda do inicio ao fim: chave Pix que o bot envia quando o cliente
+      # escolhe pix (pode ficar tambem em negocio.json -> venda.chave_pix) e
+      # por quanto tempo o pedido em andamento fica guardado.
+      BOT_CHAVE_PIX: ${BOT_CHAVE_PIX:-}
+      BOT_VENDA_TTL: ${BOT_VENDA_TTL:-1800}
+      # Grava o pedido fechado na tabela `pedidos` (tela de Pedidos do app).
+      # Precisa de BOT_PEDIDOS_DSN com permissao de escrita e BOT_EMPRESA_ID.
+      BOT_PEDIDOS_GRAVAR: ${BOT_PEDIDOS_GRAVAR:-1}
+      BOT_OPERADOR: ${BOT_OPERADOR:-Bot WhatsApp}
       # Modelo: CPU por padrao (a maquina tem 2 GB de VRAM). Temperatura baixa e
       # seed fixa deixam a resposta estavel; num_predict curto deixa rapida.
       BOT_NUM_CTX: ${BOT_NUM_CTX:-3072}

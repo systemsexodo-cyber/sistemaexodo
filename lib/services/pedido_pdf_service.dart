@@ -10,6 +10,8 @@ import '../models/forma_pagamento.dart';
 import '../models/adicional_produto.dart';
 import '../models/romaneio.dart';
 import 'impressao_service.dart';
+import '../utils/item_impressao.dart';
+import '../utils/endereco_pedido.dart';
 
 /// Serviço para geração de PDF de pedido
 class PedidoPDFService {
@@ -31,7 +33,11 @@ class PedidoPDFService {
             return pw.Column(
               crossAxisAlignment: pw.CrossAxisAlignment.start,
               children: [
-                _buildCabecalho(empresa),
+                _buildCabecalho(
+                  empresa,
+                  ehOrcamento: pedido.ehOrcamento,
+                  ehServico: _ehServico(pedido),
+                ),
                 pw.SizedBox(height: 20),
                 _buildDadosPedido(pedido, formatoData),
                 pw.SizedBox(height: 20),
@@ -51,7 +57,7 @@ class PedidoPDFService {
                   _buildObservacoes(pedido),
                 ],
                 pw.Spacer(),
-                _buildRodape(empresa, formatoData),
+                _buildRodape(empresa, formatoData, pedido),
               ],
             );
           },
@@ -64,8 +70,76 @@ class PedidoPDFService {
     }
   }
 
+  /// Mensagem curta que acompanha o PDF no WhatsApp (mesmo texto para
+  /// pedido e orçamento, mudando o título e a validade).
+  static String resumoWhatsApp({
+    required Pedido pedido,
+    required Empresa empresa,
+  }) {
+    final moeda = NumberFormat.currency(locale: 'pt_BR', symbol: 'R\$');
+    final data = DateFormat('dd/MM/yyyy');
+    final orcamento = pedido.ehOrcamento;
+    // Serviço realizado (SRV-) não é pedido: a legenda do WhatsApp sai como
+    // SERVIÇO, e não "PEDIDO SRV-0001".
+    final titulo = orcamento
+        ? 'ORÇAMENTO'
+        : (_ehServico(pedido) ? 'SERVIÇO' : 'PEDIDO');
+    final linhas = <String>[
+      '*$titulo ${pedido.numero}*',
+      empresa.nomeExibicao,
+    ];
+    if (pedido.clienteNome?.trim().isNotEmpty == true) {
+      linhas.add('Cliente: ${pedido.clienteNome}');
+    }
+    linhas.add('Data: ${data.format(pedido.dataPedido)}');
+    if (orcamento) {
+      linhas.add(
+        pedido.validadeOrcamento != null
+            ? 'Validade: ${data.format(pedido.validadeOrcamento!)}'
+            : 'Validade: a combinar',
+      );
+    }
+    linhas.add('');
+    for (final servico in pedido.servicos) {
+      linhas.add(
+        '• ${servico.descricao}: ${moeda.format(servico.valor + servico.valorAdicional)}',
+      );
+    }
+    for (final produto in pedido.produtos) {
+      linhas.add(
+        '• ${_formatarQtdItem(produto.quantidade)}x ${ItemImpressao.descricao(produto.nome)}: ${moeda.format(produto.preco * produto.quantidade)}',
+      );
+    }
+    if (pedido.descontoTotal > 0) {
+      linhas.add('Desconto: - ${moeda.format(pedido.descontoTotal)}');
+    }
+    linhas.add('');
+    linhas.add('*Total: ${moeda.format(pedido.totalGeral)}*');
+    if (orcamento) {
+      linhas.add('');
+      linhas.add('Para aprovar, é só responder esta mensagem.');
+    }
+    return linhas.join('\n');
+  }
+
+  /// Serviço realizado (SRV-) não é pedido: o documento sai só com o número.
+  /// Sem isso o cabeçalho de um SRV- aparecia escrito "PEDIDO".
+  static bool _ehServico(Pedido pedido) =>
+      pedido.numero.trim().toUpperCase().startsWith('SRV-');
+
+  /// Título do documento: ORÇAMENTO, PEDIDO ou nada (serviço).
+  static String _tituloDocumento(Pedido pedido) {
+    if (pedido.ehOrcamento) return 'ORÇAMENTO';
+    if (_ehServico(pedido)) return '';
+    return 'PEDIDO';
+  }
+
   /// Constrói cabeçalho do PDF
-  static pw.Widget _buildCabecalho(Empresa empresa) {
+  static pw.Widget _buildCabecalho(
+    Empresa empresa, {
+    bool ehOrcamento = false,
+    bool ehServico = false,
+  }) {
     return pw.Container(
       padding: const pw.EdgeInsets.all(15),
       decoration: pw.BoxDecoration(
@@ -76,14 +150,15 @@ class PedidoPDFService {
         crossAxisAlignment: pw.CrossAxisAlignment.center,
         mainAxisAlignment: pw.MainAxisAlignment.center,
         children: [
-          pw.Text(
-            'PEDIDO',
-            style: pw.TextStyle(
-              fontSize: 16,
-              fontWeight: pw.FontWeight.bold,
+          if (!ehServico)
+            pw.Text(
+              ehOrcamento ? 'ORÇAMENTO' : 'PEDIDO',
+              style: pw.TextStyle(
+                fontSize: 16,
+                fontWeight: pw.FontWeight.bold,
+              ),
+              textAlign: pw.TextAlign.center,
             ),
-            textAlign: pw.TextAlign.center,
-          ),
           pw.SizedBox(height: 10),
           pw.Center(
             child: pw.Text(
@@ -138,13 +213,14 @@ class PedidoPDFService {
           pw.Column(
             crossAxisAlignment: pw.CrossAxisAlignment.start,
             children: [
-              pw.Text(
-                'PEDIDO',
-                style: pw.TextStyle(
-                  fontSize: 14,
-                  fontWeight: pw.FontWeight.bold,
+              if (_tituloDocumento(pedido).isNotEmpty)
+                pw.Text(
+                  _tituloDocumento(pedido),
+                  style: pw.TextStyle(
+                    fontSize: 14,
+                    fontWeight: pw.FontWeight.bold,
+                  ),
                 ),
-              ),
               pw.SizedBox(height: 5),
               pw.Text(
                 'Nº: ${pedido.numero}',
@@ -155,6 +231,16 @@ class PedidoPDFService {
                 'Status: ${pedido.status}',
                 style: const pw.TextStyle(fontSize: 11),
               ),
+              if (pedido.ehOrcamento) ...[
+                pw.SizedBox(height: 3),
+                pw.Text(
+                  'Validade: ${_textoValidade(pedido)}',
+                  style: pw.TextStyle(
+                    fontSize: 11,
+                    fontWeight: pw.FontWeight.bold,
+                  ),
+                ),
+              ],
               if (pedido.senha != null && pedido.senha!.isNotEmpty) ...[
                 pw.SizedBox(height: 5),
                 pw.Text(
@@ -188,6 +274,9 @@ class PedidoPDFService {
 
   /// Constrói informações do cliente
   static pw.Widget _buildCliente(Pedido pedido) {
+    // Endereço que veio cortado do cadastro ("Rua X..") é completado com os
+    // dados do cliente antes de ir para o papel.
+    pedido = EnderecoPedido.completar(pedido);
     if (pedido.clienteNome == null || pedido.clienteNome!.isEmpty) {
       return pw.Container(
         padding: const pw.EdgeInsets.all(12),
@@ -318,6 +407,11 @@ class PedidoPDFService {
   /// Constrói bloco de entrega (A4) com endereço destacado para o entregador
   static pw.Widget _buildDeliveryA4(Pedido pedido) {
     final info = pedido.deliveryInfo!;
+    // Retirada: bloco mostra o local de retirada e, separado abaixo, o
+    // endereço do cliente.
+    final bool retirada = EnderecoPedido.ehRetirada(info.logradouro);
+    final String? enderecoCliente =
+        retirada ? EnderecoPedido.enderecoDoCliente(pedido) : null;
     final String? previsao =
         info.previsaoEntrega?.trim().isNotEmpty == true ? info.previsaoEntrega!.trim() : null;
 
@@ -331,7 +425,7 @@ class PedidoPDFService {
         crossAxisAlignment: pw.CrossAxisAlignment.start,
         children: [
           pw.Text(
-            'ENTREGA / DELIVERY',
+            retirada ? 'RETIRADA NA LOJA' : 'ENTREGA / DELIVERY',
             style: pw.TextStyle(
               fontSize: 14,
               fontWeight: pw.FontWeight.bold,
@@ -371,7 +465,11 @@ class PedidoPDFService {
                 ],
                 pw.SizedBox(height: 6),
                 pw.Text(
-                  'ENDEREÇO DE ENTREGA',
+                  retirada
+                      ? 'LOCAL DE RETIRADA'
+                      : pedido.ehOrcamento
+                          ? 'ENDEREÇO DO SERVIÇO'
+                          : 'ENDEREÇO DE ENTREGA',
                   style: pw.TextStyle(
                     fontSize: 11,
                     fontWeight: pw.FontWeight.bold,
@@ -380,22 +478,25 @@ class PedidoPDFService {
                 ),
                 pw.SizedBox(height: 4),
                 pw.Text(
-                  '${info.logradouro}, ${info.numero}',
+                  retirada
+                      ? info.logradouro.trim()
+                      : '${EnderecoPedido.logradouroCompleto(info.logradouro, EnderecoPedido.clienteDoPedido(pedido)) ?? info.logradouro}, ${info.numero}',
                   style: pw.TextStyle(
                     fontSize: 15,
                     fontWeight: pw.FontWeight.bold,
                     color: PdfColors.black,
                   ),
                 ),
-                pw.Text(
-                  '${info.bairro} - ${info.cidade}/${info.uf}',
-                  style: pw.TextStyle(
-                    fontSize: 11,
-                    fontWeight: pw.FontWeight.bold,
-                    color: PdfColors.black,
+                if (!retirada)
+                  pw.Text(
+                    '${info.bairro} - ${info.cidade}/${info.uf}',
+                    style: pw.TextStyle(
+                      fontSize: 11,
+                      fontWeight: pw.FontWeight.bold,
+                      color: PdfColors.black,
+                    ),
                   ),
-                ),
-                if (info.cep != null && info.cep!.isNotEmpty)
+                if (!retirada && info.cep != null && info.cep!.isNotEmpty)
                   pw.Text(
                     'CEP: ${info.cep}',
                     style: pw.TextStyle(
@@ -404,6 +505,29 @@ class PedidoPDFService {
                       color: PdfColors.black,
                     ),
                   ),
+                // Endereço do cliente em linha separada, abaixo do local de
+                // retirada.
+                if (retirada && enderecoCliente != null && enderecoCliente.isNotEmpty) ...[
+                  pw.SizedBox(height: 6),
+                  pw.Divider(color: PdfColors.grey500),
+                  pw.SizedBox(height: 4),
+                  pw.Text(
+                    'ENDEREÇO DO CLIENTE',
+                    style: pw.TextStyle(
+                      fontSize: 11,
+                      fontWeight: pw.FontWeight.bold,
+                      color: PdfColors.black,
+                    ),
+                  ),
+                  pw.SizedBox(height: 2),
+                  pw.Text(
+                    enderecoCliente,
+                    style: pw.TextStyle(
+                      fontSize: 12,
+                      color: PdfColors.black,
+                    ),
+                  ),
+                ],
                 if (info.observacoes != null && info.observacoes!.isNotEmpty) ...[
                   pw.SizedBox(height: 4),
                   pw.Text(
@@ -465,7 +589,9 @@ class PedidoPDFService {
     // Adicionar produtos
     for (final produto in pedido.produtos) {
       todosItens.add(_ItemLinha(
-        nome: produto.isBonus ? '${produto.nome} (BRINDE)' : produto.nome,
+        nome: produto.isBonus
+            ? '${ItemImpressao.descricao(produto.nome)} (BRINDE)'
+            : ItemImpressao.descricao(produto.nome),
         quantidade: produto.quantidade,
         precoUnitario: produto.preco,
         tipo: 'Produto',
@@ -618,6 +744,22 @@ class PedidoPDFService {
   }
 
   /// Constrói totais
+  /// Validade do orçamento em texto curto: "07/12/2026 (7 dias)", "a combinar"
+  /// quando a proposta não tem prazo.
+  static String _textoValidade(Pedido pedido) {
+    final validade = pedido.validadeOrcamento;
+    if (validade == null) return 'a combinar';
+    final data = DateFormat('dd/MM/yyyy').format(validade);
+    final referencia = pedido.ehOrcamento ? pedido.dataPedido : DateTime.now();
+    final dias = DateTime(validade.year, validade.month, validade.day)
+        .difference(
+          DateTime(referencia.year, referencia.month, referencia.day),
+        )
+        .inDays;
+    if (dias > 0) return '$data ($dias dias)';
+    return data;
+  }
+
   static pw.Widget _buildTotal(Pedido pedido, NumberFormat formatoMoeda) {
     return pw.Container(
       padding: const pw.EdgeInsets.all(15),
@@ -655,6 +797,38 @@ class PedidoPDFService {
               ),
             ],
           ),
+          if (pedido.descontoTotal > 0) ...[
+            pw.SizedBox(height: 5),
+            pw.Row(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              children: [
+                pw.Text(
+                  'Desconto:',
+                  style: const pw.TextStyle(fontSize: 11),
+                ),
+                pw.Text(
+                  '- ${formatoMoeda.format(pedido.descontoTotal)}',
+                  style: const pw.TextStyle(fontSize: 11),
+                ),
+              ],
+            ),
+          ],
+          if (pedido.acrescimoTotal > 0) ...[
+            pw.SizedBox(height: 5),
+            pw.Row(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              children: [
+                pw.Text(
+                  'Acréscimo:',
+                  style: const pw.TextStyle(fontSize: 11),
+                ),
+                pw.Text(
+                  formatoMoeda.format(pedido.acrescimoTotal),
+                  style: const pw.TextStyle(fontSize: 11),
+                ),
+              ],
+            ),
+          ],
           pw.SizedBox(height: 10),
           pw.Divider(),
           pw.SizedBox(height: 10),
@@ -838,7 +1012,7 @@ class PedidoPDFService {
   }
 
   /// Constrói rodapé
-  static pw.Widget _buildRodape(Empresa empresa, DateFormat formatoData) {
+  static pw.Widget _buildRodape(Empresa empresa, DateFormat formatoData, Pedido pedido) {
     return pw.Container(
       padding: const pw.EdgeInsets.all(10),
       decoration: pw.BoxDecoration(
@@ -848,6 +1022,30 @@ class PedidoPDFService {
       child: pw.Column(
         crossAxisAlignment: pw.CrossAxisAlignment.center,
         children: [
+          if (pedido.ehOrcamento) ...[
+            pw.Text(
+              'ORÇAMENTO - PROPOSTA COMERCIAL',
+              style: pw.TextStyle(
+                fontSize: 10,
+                fontWeight: pw.FontWeight.bold,
+              ),
+              textAlign: pw.TextAlign.center,
+            ),
+            pw.SizedBox(height: 3),
+            pw.Text(
+              'Validade: ${_textoValidade(pedido)}',
+              style: const pw.TextStyle(fontSize: 8),
+              textAlign: pw.TextAlign.center,
+            ),
+            pw.SizedBox(height: 2),
+            // Observação do orçamento configurada na empresa (Editar Empresa).
+            pw.Text(
+              empresa.orcamentoObservacao ?? Empresa.orcamentoObservacaoPadrao,
+              style: const pw.TextStyle(fontSize: 8),
+              textAlign: pw.TextAlign.center,
+            ),
+            pw.SizedBox(height: 6),
+          ],
           pw.Text(
             'Documento gerado em ${formatoData.format(DateTime.now())}',
             style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey600),
@@ -964,6 +1162,8 @@ class PedidoPDFService {
       if (pedido.observacoes?.isNotEmpty == true) {
         alturaEstimada += 40.0;
       }
+      // Bloco de validade da proposta (só em orçamento)
+      if (pedido.ehOrcamento) alturaEstimada += 40.0;
       alturaEstimada += 60.0; // Rodapé final
       
       // Margem de segurança (mínimo de 350pt)
@@ -998,7 +1198,12 @@ class PedidoPDFService {
                   _buildObservacoesTermico(pedido, fontSizeCorpo),
                 ],
                 pw.SizedBox(height: 4),
-                _buildRodapeTermico(empresa, formatoData, fontSizeCorpo),
+                _buildRodapeTermico(
+                  empresa,
+                  formatoData,
+                  fontSizeCorpo,
+                  pedido,
+                ),
               ],
             );
           },
@@ -1042,7 +1247,11 @@ class PedidoPDFService {
       crossAxisAlignment: pw.CrossAxisAlignment.center,
       children: [
         pw.Text(
-          'PEDIDO Nº: ${pedido.numero}',
+          pedido.ehOrcamento
+              ? 'ORÇAMENTO Nº: ${pedido.numero}'
+              : _ehServico(pedido)
+              ? 'Nº: ${pedido.numero}'
+              : 'PEDIDO Nº: ${pedido.numero}',
           style: pw.TextStyle(fontSize: fontSizeCorpo + 1, fontWeight: pw.FontWeight.bold),
           textAlign: pw.TextAlign.center,
         ),
@@ -1068,11 +1277,28 @@ class PedidoPDFService {
           pw.SizedBox(height: 4),
         ],
         pw.SizedBox(height: 3),
-        pw.Text(
-          '${pedido.status} - ${formatoData.format(pedido.dataPedido)}',
-          style: pw.TextStyle(fontSize: fontSizeCorpo - 1),
-          textAlign: pw.TextAlign.center,
-        ),
+        if (pedido.ehOrcamento) ...[
+          // Proposta: data de emissão e prazo de validade bem à vista.
+          pw.Text(
+            'Data: ${formatoData.format(pedido.dataPedido)}',
+            style: pw.TextStyle(fontSize: fontSizeCorpo - 1),
+            textAlign: pw.TextAlign.center,
+          ),
+          pw.SizedBox(height: 2),
+          pw.Text(
+            'Validade: ${_textoValidade(pedido)}',
+            style: pw.TextStyle(
+              fontSize: fontSizeCorpo + 1,
+              fontWeight: pw.FontWeight.bold,
+            ),
+            textAlign: pw.TextAlign.center,
+          ),
+        ] else
+          pw.Text(
+            '${pedido.status} - ${formatoData.format(pedido.dataPedido)}',
+            style: pw.TextStyle(fontSize: fontSizeCorpo - 1),
+            textAlign: pw.TextAlign.center,
+          ),
         pw.SizedBox(height: 3),
         pw.Divider(thickness: 0.5),
       ],
@@ -1081,10 +1307,24 @@ class PedidoPDFService {
 
   /// Constrói informações do cliente térmico (com endereço de delivery destacado para o entregador)
   static pw.Widget _buildClienteTermico(Pedido pedido, double fontSizeCorpo) {
+    pedido = EnderecoPedido.completar(pedido);
     final info = pedido.deliveryInfo;
-    final String? enderecoLinha = info != null
-        ? '${info.logradouro}, ${info.numero}'
-        : (pedido.clienteEndereco?.isNotEmpty == true ? pedido.clienteEndereco : null);
+    // Retirada: o texto do pedido é o endereço da loja. Ele não deve ser
+    // misturado com número/bairro/cidade do cliente, senão a leitura confunde.
+    final bool retirada = EnderecoPedido.ehRetirada(info?.logradouro) ||
+        (info == null && EnderecoPedido.ehRetirada(pedido.clienteEndereco));
+    final String? retiradaLinha = !retirada
+        ? null
+        : (EnderecoPedido.ehRetirada(info?.logradouro)
+                ? info!.logradouro.trim()
+                : (pedido.clienteEndereco ?? '').trim());
+    final String? enderecoCliente =
+        retirada ? EnderecoPedido.enderecoDoCliente(pedido) : null;
+    final String? enderecoLinha = retirada
+        ? (retiradaLinha != null && retiradaLinha.isNotEmpty ? retiradaLinha : null)
+        : info != null
+            ? '${EnderecoPedido.logradouroCompleto(info.logradouro, EnderecoPedido.clienteDoPedido(pedido)) ?? info.logradouro}, ${info.numero}'
+            : (pedido.clienteEndereco?.isNotEmpty == true ? pedido.clienteEndereco : null);
     final bool temEntrega = info != null || (enderecoLinha != null && enderecoLinha.isNotEmpty);
     final String? previsao = info?.previsaoEntrega?.trim();
     final bool temPrevisao = previsao != null && previsao.isNotEmpty;
@@ -1100,7 +1340,11 @@ class PedidoPDFService {
             padding: const pw.EdgeInsets.symmetric(vertical: 3),
             decoration: const pw.BoxDecoration(color: PdfColors.black),
             child: pw.Text(
-              ' *** ENTREGA / DELIVERY ***',
+              retirada
+                  ? ' *** RETIRADA NA LOJA ***'
+                  : pedido.ehOrcamento
+                      ? ' *** ENDEREÇO DO SERVIÇO ***'
+                      : ' *** ENTREGA / DELIVERY ***',
               style: pw.TextStyle(
                 fontSize: fontSizeCorpo + 2,
                 fontWeight: pw.FontWeight.bold,
@@ -1139,7 +1383,11 @@ class PedidoPDFService {
                 ],
                 pw.SizedBox(height: 4),
                 pw.Text(
-                  'ENDEREÇO DE ENTREGA',
+                  retirada
+                      ? 'LOCAL DE RETIRADA'
+                      : pedido.ehOrcamento
+                          ? 'ENDEREÇO DO SERVIÇO'
+                          : 'ENDEREÇO DE ENTREGA',
                   style: pw.TextStyle(
                     fontSize: fontSizeCorpo + 3,
                     fontWeight: pw.FontWeight.bold,
@@ -1154,8 +1402,27 @@ class PedidoPDFService {
                       fontWeight: pw.FontWeight.bold,
                     ),
                   ),
+                // Na retirada, o endereço do cliente sai separado e abaixo do
+                // local de retirada, para não se misturar com o endereço da loja.
+                if (retirada && enderecoCliente != null && enderecoCliente.isNotEmpty) ...[
+                  pw.SizedBox(height: 4),
+                  pw.Divider(thickness: 0.5),
+                  pw.SizedBox(height: 3),
+                  pw.Text(
+                    'ENDEREÇO DO CLIENTE',
+                    style: pw.TextStyle(
+                      fontSize: fontSizeCorpo + 1,
+                      fontWeight: pw.FontWeight.bold,
+                    ),
+                  ),
+                  pw.SizedBox(height: 2),
+                  pw.Text(
+                    enderecoCliente,
+                    style: pw.TextStyle(fontSize: fontSizeCorpo + 1),
+                  ),
+                ],
                 if (info != null) ...[
-                  if (info.bairro.isNotEmpty)
+                  if (!retirada && info.bairro.isNotEmpty)
                     pw.Text(
                       'Bairro: ${info.bairro}',
                       style: pw.TextStyle(
@@ -1163,7 +1430,7 @@ class PedidoPDFService {
                         fontWeight: pw.FontWeight.bold,
                       ),
                     ),
-                  if (info.cidade.isNotEmpty)
+                  if (!retirada && info.cidade.isNotEmpty)
                     pw.Text(
                       info.uf.isNotEmpty ? '${info.cidade} - ${info.uf}' : info.cidade,
                       style: pw.TextStyle(
@@ -1171,7 +1438,7 @@ class PedidoPDFService {
                         fontWeight: pw.FontWeight.bold,
                       ),
                     ),
-                  if (info.cep != null && info.cep!.isNotEmpty)
+                  if (!retirada && info.cep != null && info.cep!.isNotEmpty)
                     pw.Text(
                       'CEP: ${info.cep}',
                       style: pw.TextStyle(
@@ -1211,36 +1478,49 @@ class PedidoPDFService {
                 pw.SizedBox(height: 4),
                 pw.Divider(thickness: 1),
                 pw.SizedBox(height: 3),
-                // Horário do pedido e previsão de entrega para o entregador
-                pw.Row(
-                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                  children: [
-                    pw.Text(
-                      'HORA DO PEDIDO:',
-                      style: pw.TextStyle(
-                        fontSize: fontSizeCorpo + 1,
-                        fontWeight: pw.FontWeight.bold,
-                      ),
+                // Horário do pedido e previsão de entrega para o entregador.
+                // No orçamento a data sai em linha única (cabe na bobina sem
+                // estourar a borda da caixa).
+                if (pedido.ehOrcamento)
+                  pw.Text(
+                    'DATA DO ORÇAMENTO: ${DateFormat('dd/MM/yyyy HH:mm').format(dataPedido)}',
+                    style: pw.TextStyle(
+                      fontSize: fontSizeCorpo,
+                      fontWeight: pw.FontWeight.bold,
                     ),
-                    pw.Text(
-                      DateFormat('HH:mm').format(dataPedido),
-                      style: pw.TextStyle(
-                        fontSize: fontSizeCorpo + 2,
-                        fontWeight: pw.FontWeight.bold,
+                  )
+                else
+                  pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Text(
+                        'HORA DO PEDIDO:',
+                        style: pw.TextStyle(
+                          fontSize: fontSizeCorpo + 1,
+                          fontWeight: pw.FontWeight.bold,
+                        ),
                       ),
-                    ),
-                  ],
-                ),
+                      pw.Text(
+                        DateFormat('HH:mm').format(dataPedido),
+                        style: pw.TextStyle(
+                          fontSize: fontSizeCorpo + 2,
+                          fontWeight: pw.FontWeight.bold,
+                        ),
+                      ),
+                    ],
+                  ),
                 if (temPrevisao) ...[
                   pw.SizedBox(height: 2),
                   pw.Row(
                     mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                     children: [
-                      pw.Text(
-                        'PREVISÃO ENTREGA:',
-                        style: pw.TextStyle(
-                          fontSize: fontSizeCorpo + 1,
-                          fontWeight: pw.FontWeight.bold,
+                      pw.Expanded(
+                        child: pw.Text(
+                          'PREVISÃO ENTREGA:',
+                          style: pw.TextStyle(
+                            fontSize: fontSizeCorpo + 1,
+                            fontWeight: pw.FontWeight.bold,
+                          ),
                         ),
                       ),
                       pw.Text(
@@ -1288,7 +1568,9 @@ class PedidoPDFService {
     // Adicionar produtos
     for (final produto in pedido.produtos) {
       todosItens.add(_ItemLinha(
-        nome: produto.isBonus ? '${produto.nome} (BRINDE)' : produto.nome,
+        nome: produto.isBonus
+            ? '${ItemImpressao.descricao(produto.nome)} (BRINDE)'
+            : ItemImpressao.descricao(produto.nome),
         quantidade: produto.quantidade,
         precoUnitario: produto.preco,
         tipo: 'Produto',
@@ -1475,6 +1757,34 @@ class PedidoPDFService {
             ),
           ],
         ),
+        if (pedido.descontoTotal > 0)
+          pw.Row(
+            mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+            children: [
+              pw.Text(
+                'DESCONTO:',
+                style: pw.TextStyle(fontSize: fontSizeCorpo - 1),
+              ),
+              pw.Text(
+                '- ${formatoMoeda.format(pedido.descontoTotal)}',
+                style: pw.TextStyle(fontSize: fontSizeCorpo - 1),
+              ),
+            ],
+          ),
+        if (pedido.acrescimoTotal > 0)
+          pw.Row(
+            mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+            children: [
+              pw.Text(
+                'ACRÉSCIMO:',
+                style: pw.TextStyle(fontSize: fontSizeCorpo - 1),
+              ),
+              pw.Text(
+                formatoMoeda.format(pedido.acrescimoTotal),
+                style: pw.TextStyle(fontSize: fontSizeCorpo - 1),
+              ),
+            ],
+          ),
         if (pedido.deliveryInfo?.taxaEntrega != null && pedido.deliveryInfo!.taxaEntrega > 0)
         pw.Row(
           mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
@@ -1686,7 +1996,12 @@ class PedidoPDFService {
   }
 
   /// Constrói rodapé térmico
-  static pw.Widget _buildRodapeTermico(Empresa empresa, DateFormat formatoData, double fontSizeCorpo) {
+  static pw.Widget _buildRodapeTermico(
+    Empresa empresa,
+    DateFormat formatoData,
+    double fontSizeCorpo,
+    Pedido pedido,
+  ) {
     return pw.Column(
       crossAxisAlignment: pw.CrossAxisAlignment.center,
       children: [
@@ -1697,6 +2012,26 @@ class PedidoPDFService {
           textAlign: pw.TextAlign.center,
         ),
         pw.SizedBox(height: 2),
+        if (pedido.ehOrcamento) ...[
+          pw.Text(
+            pedido.validadeOrcamento != null
+                ? 'ORÇAMENTO VÁLIDO ATÉ ${DateFormat('dd/MM/yyyy').format(pedido.validadeOrcamento!)}'
+                : 'ORÇAMENTO SEM PRAZO DE VALIDADE',
+            style: pw.TextStyle(
+              fontSize: fontSizeCorpo,
+              fontWeight: pw.FontWeight.bold,
+            ),
+            textAlign: pw.TextAlign.center,
+          ),
+          pw.SizedBox(height: 1),
+          pw.Text(
+            empresa.orcamentoObservacao ??
+                'Proposta comercial - não é nota fiscal.',
+            style: pw.TextStyle(fontSize: fontSizeCorpo - 1),
+            textAlign: pw.TextAlign.center,
+          ),
+          pw.SizedBox(height: 3),
+        ],
         pw.Text(
           'Obrigado pela preferência!',
           style: pw.TextStyle(
@@ -1877,7 +2212,12 @@ class PedidoPDFService {
                   _buildTotalTermico(pedido, formatoMoeda, fontSizeCorpo),
                   _buildPagamentosTermico(pedido, formatoMoeda, fontSizeCorpo),
                   _buildObservacoesTermico(pedido, fontSizeCorpo),
-                  _buildRodapeTermico(empresa, formatoData, fontSizeCorpo),
+                  _buildRodapeTermico(
+                    empresa,
+                    formatoData,
+                    fontSizeCorpo,
+                    pedido,
+                  ),
                   pw.SizedBox(height: 20), // Espaço para corte entre cupons
                   pw.Text('- - - - - - CORTE AQUI - - - - - -', style: pw.TextStyle(fontSize: fontSizeCorpo - 1)),
                 ],
@@ -1995,7 +2335,9 @@ class PedidoPDFService {
     // Adicionar produtos
     for (final produto in pedido.produtos) {
       todosItens.add(_ItemLinha(
-        nome: produto.isBonus ? '${produto.nome} (BRINDE)' : produto.nome,
+        nome: produto.isBonus
+            ? '${ItemImpressao.descricao(produto.nome)} (BRINDE)'
+            : ItemImpressao.descricao(produto.nome),
         quantidade: produto.quantidade,
         precoUnitario: 0,
         tipo: 'Produto',
@@ -2170,7 +2512,7 @@ class PedidoPDFService {
                       ),
                       pw.SizedBox(height: 5),
                       pw.Text('Cliente: ${pedido.clienteNome ?? "Não informado"} (Tel: ${pedido.clienteTelefone ?? "N/A"})'),
-                      pw.Text('Endereço: ${pedido.clienteEndereco ?? "Não informado"}'),
+                      pw.Text('Endereço: ${EnderecoPedido.montar(pedido.clienteEndereco, EnderecoPedido.clienteDoPedido(pedido)) ?? "Não informado"}'),
                       if (pedido.produtos.isNotEmpty) ...[
                         pw.SizedBox(height: 5),
                         pw.Text('Produtos:', style: pw.TextStyle(fontSize: 10, fontWeight: pw.FontWeight.bold)),

@@ -244,12 +244,30 @@ class ConfigServidorMobile {
     }
   }
 
-  static Future<void> salvarUltimoDestino(String host, int porta) async {
+  /// Nome do computador salvo no aparelho.
+  /// Usado para identificar o PC na rede local sem precisar do IP.
+  static const String _chaveNomePc = 'exodo_nome_pc';
+
+  /// Lê o nome do computador salvo.
+  static Future<String> carregarNomePc() async {
+    if (!aplicavel) return '';
+    try {
+      final sp = await SharedPreferences.getInstance();
+      return (sp.getString(_chaveNomePc) ?? '').trim();
+    } catch (e) {
+      debugPrint('>>> [ConfigServidor] Erro ao ler nome do PC: $e');
+      return '';
+    }
+  }
+
+  /// Grava o nome do computador escolhido na tela "Configurar servidor".
+  static Future<void> salvarNome(String nome) async {
     if (!aplicavel) return;
     try {
       final sp = await SharedPreferences.getInstance();
-      await sp.setString(_chaveUltimoHost, host);
-      await sp.setString(_chaveUltimoPorta, '$porta');
-    } catch (_) {}
+      await sp.setString(_chaveNomePc, nome.trim());
+    } catch (e) {
+      debugPrint('>>> [ConfigServidor] Erro ao salvar nome do PC: $e');
+    }
   }
 }

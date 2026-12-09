@@ -64,17 +64,52 @@ class ResultadoLicencaInstalacao {
   bool get podeUsar => estado == EstadoLicencaInstalacao.valida;
 }
 
+/// Empresa devolvida pela nuvem quando o login vale para mais de uma.
+class EmpresaLicenca {
+  final String id;
+  final String nome;
+
+  const EmpresaLicenca({required this.id, required this.nome});
+}
+
 /// Resposta de ativar/renovar vinda da nuvem.
 class RespostaLicencaInstalacao {
   final bool ok;
   final String mensagem;
   final String? codigo;
+  /// Preenchida quando o login do cliente vale para várias empresas
+  /// (`codigo == 'empresa_ambigua'`): a tela pede para escolher uma.
+  final List<EmpresaLicenca> empresas;
 
   const RespostaLicencaInstalacao({
     required this.ok,
     this.mensagem = '',
     this.codigo,
+    this.empresas = const [],
   });
+}
+
+/// Resultado do pedido de renovação feito pelo próprio cliente na tela de
+/// ativação (botão "Solicitar renovação").
+///
+/// - `liberado`: o suporte gerou o código para este computador e ele já foi
+///   aplicado — o sistema abre;
+/// - `renovado`: a mensalidade estava em dia e a licença nova foi gravada;
+/// - `pendente`: o pedido ficou na fila do suporte; tocar de novo consulta se
+///   já houve liberação;
+/// - `erro`: nada foi liberado.
+class RespostaRenovacao {
+  final bool ok;
+  final String status;
+  final String mensagem;
+
+  const RespostaRenovacao({
+    required this.ok,
+    required this.status,
+    this.mensagem = '',
+  });
+
+  bool get liberado => ok && status != 'pendente';
 }
 
 class LicencaInstalacaoService {
@@ -82,6 +117,8 @@ class LicencaInstalacaoService {
   static const _chaveUltimaVerificacao =
       'exodo_licenca_instalacao_ultima_verificacao';
   static const _chaveCodigoOffline = 'exodo_licenca_codigo_offline';
+  /// Dia (UTC) da última tentativa de renovação silenciosa: uma por dia.
+  static const _chaveUltimaRenovacao = 'exodo_licenca_ultima_renovacao';
   static const _prazoDias = 30;
 
   static final http.Client _client = http.Client();
@@ -504,6 +541,84 @@ class LicencaInstalacaoService {
   static Future<RespostaLicencaInstalacao> renovar() =>
       _chamarNuvem('renovar');
 
+  /// Botão "Solicitar renovação" da tela de ativação.
+  ///
+  /// A nuvem responde de três jeitos:
+  /// - `renovado`: a mensalidade está em dia e a licença nova já foi gravada;
+  /// - `liberado`: o suporte liberou este computador; o código curto vem preso
+  ///   ao ID da máquina e é aplicado aqui na hora;
+  /// - `pendente`: o pedido ficou na fila do suporte. Chamar de novo consulta
+  ///   se já houve liberação.
+  static Future<RespostaRenovacao> solicitarRenovacao() async {
+    try {
+      final machineId = await identificadorMaquina();
+      final machineName = kIsWeb ? '' : Platform.localHostname;
+      final resposta = await _post({
+        'action': 'solicitar',
+        'machine_id': machineId,
+        'machine_name': machineName,
+      });
+
+      final status = resposta.statusCode;
+      final corpo = resposta.corpo;
+
+      if (status < 200 || status >= 300) {
+        return RespostaRenovacao(
+          ok: false,
+          status: 'erro',
+          mensagem: (corpo['erro'] ?? 'Não foi possível pedir a renovação.')
+              .toString(),
+        );
+      }
+
+      // O suporte liberou: o código só vale neste computador.
+      final codigo = corpo['codigo']?.toString() ?? '';
+      if (codigo.isNotEmpty) {
+        final aplicado = await aplicarCodigoOffline(codigo);
+        final expira = validarCodigoOffline(codigo, machineId);
+        return RespostaRenovacao(
+          ok: aplicado.ok,
+          status: aplicado.ok ? 'liberado' : 'erro',
+          mensagem: !aplicado.ok
+              ? aplicado.mensagem
+              : expira != null
+              ? 'Liberação recebida. Sistema liberado até ${_formatarData(expira)}.'
+              : aplicado.mensagem,
+        );
+      }
+
+      // Mensalidade em dia: a nuvem devolveu a licença assinada.
+      final documento = corpo['documento'];
+      if (documento is Map) {
+        await _salvarDocumento(Map<String, dynamic>.from(documento));
+        final licenca = _decodificar(jsonEncode(documento))?.licenca;
+        return RespostaRenovacao(
+          ok: licenca != null,
+          status: licenca != null ? 'renovado' : 'erro',
+          mensagem: licenca != null
+              ? 'Licença renovada até ${_formatarData(licenca.expiraEm)}.'
+              : 'A licença recebida não pôde ser validada.',
+        );
+      }
+
+      return RespostaRenovacao(
+        ok: true,
+        status: 'pendente',
+        mensagem: (corpo['mensagem'] ??
+                'Pedido enviado ao suporte. A liberação vale só para este computador.')
+            .toString(),
+      );
+    } catch (e) {
+      debugPrint('>>> [LicencaInstalacao] Falha ao pedir renovação: $e');
+      return const RespostaRenovacao(
+        ok: false,
+        status: 'erro',
+        mensagem:
+            'Sem conexão com a nuvem de licenças. Verifique a internet e tente novamente.',
+      );
+    }
+  }
+
   /// Liga este computador à empresa logada (usado na renovação, para a nuvem
   /// conferir o pagamento da empresa certa). Falha em silêncio: não pode
   /// atrapalhar o uso do sistema.
@@ -528,6 +643,133 @@ class LicencaInstalacaoService {
       debugPrint('>>> [LicencaInstalacao] Não foi possível vincular empresa: $e');
     } finally {
       _vinculando.remove(id);
+    }
+  }
+
+  /// Liberação sem e-mail e sem senha: o computador pede a licença sozinho.
+  ///
+  /// A nuvem já tem o vínculo desta máquina (licença anterior, código de venda
+  /// emitido para ela ou pedido de renovação feito por ela), então confere a
+  /// mensalidade da empresa e renova na hora — a licença vale até o vencimento
+  /// da mensalidade paga. É a chamada que o app refaz sozinho todo mês.
+  static Future<RespostaLicencaInstalacao> liberarPelaMaquina() =>
+      _liberar(const {});
+
+  /// Liberação com o login do sistema, para quando o computador ainda não tem
+  /// vínculo com nenhuma empresa (primeira instalação de um cliente novo).
+  static Future<RespostaLicencaInstalacao> liberarOnline({
+    required String email,
+    required String senha,
+    String? empresaId,
+  }) => _liberar({
+    'email': email.trim(),
+    'senha': senha.trim(),
+    if (empresaId != null && empresaId.trim().isNotEmpty)
+      'empresa_id': empresaId.trim(),
+  });
+
+  /// Renovação silenciosa: perto do vencimento (ou já vencida, ou com o arquivo
+  /// perdido), tenta a liberação pela própria máquina. Sem internet ou com a
+  /// mensalidade pendente não muda nada — quem explica o motivo é a tela.
+  static Future<ResultadoLicencaInstalacao> renovarAutomatica({
+    int diasAntes = 5,
+  }) async {
+    final atual = await verificar();
+    try {
+      final licenca = atual.licenca;
+      final pertoDoFim = licenca != null && licenca.diasRestantes <= diasAntes;
+      final semLicenca =
+          atual.estado == EstadoLicencaInstalacao.expirada ||
+          atual.estado == EstadoLicencaInstalacao.ausente;
+      if (!pertoDoFim && !semLicenca) return atual;
+
+      // Uma tentativa por dia: sem isso, abrir o sistema várias vezes na
+      // janela dos últimos dias renovaria (e gravaria histórico) toda vez.
+      final prefs = await SharedPreferences.getInstance();
+      final hoje = DateTime.now().toUtc().toIso8601String().substring(0, 10);
+      if (prefs.getString(_chaveUltimaRenovacao) == hoje) return atual;
+      await prefs.setString(_chaveUltimaRenovacao, hoje);
+
+      final resposta = await liberarPelaMaquina();
+      if (!resposta.ok) return atual;
+      return verificar();
+    } catch (e) {
+      debugPrint('>>> [LicencaInstalacao] Renovação automática falhou: $e');
+      return atual;
+    }
+  }
+
+  static Future<RespostaLicencaInstalacao> _liberar(
+    Map<String, dynamic> extra,
+  ) async {
+    try {
+      final machineId = await identificadorMaquina();
+      final machineName = kIsWeb ? '' : Platform.localHostname;
+      final resposta = await _post({
+        'action': 'liberar',
+        'machine_id': machineId,
+        'machine_name': machineName,
+        ...extra,
+      });
+
+      final status = resposta.statusCode;
+      final corpo = resposta.corpo;
+
+      if (status >= 200 && status < 300) {
+        final documento = corpo['documento'];
+        if (documento is! Map) {
+          return const RespostaLicencaInstalacao(
+            ok: false,
+            mensagem: 'A nuvem respondeu sem a licença. Tente novamente.',
+          );
+        }
+        await _salvarDocumento(Map<String, dynamic>.from(documento));
+
+        final licenca = _decodificar(jsonEncode(documento))?.licenca;
+        if (licenca == null) {
+          return const RespostaLicencaInstalacao(
+            ok: false,
+            mensagem: 'A licença recebida não pôde ser validada.',
+          );
+        }
+        final empresa = (corpo['empresa_nome'] ?? '').toString().trim();
+        return RespostaLicencaInstalacao(
+          ok: true,
+          mensagem: 'Sistema liberado até ${_formatarData(licenca.expiraEm)}'
+              '${empresa.isEmpty ? '' : ' para $empresa'}',
+        );
+      }
+
+      final empresas = <EmpresaLicenca>[];
+      final lista = corpo['empresas'];
+      if (lista is List) {
+        for (final item in lista) {
+          if (item is! Map) continue;
+          final id = (item['id'] ?? '').toString().trim();
+          if (id.isEmpty) continue;
+          empresas.add(
+            EmpresaLicenca(
+              id: id,
+              nome: (item['nome'] ?? id).toString(),
+            ),
+          );
+        }
+      }
+
+      return RespostaLicencaInstalacao(
+        ok: false,
+        mensagem: (corpo['erro'] ?? 'Não foi possível liberar o sistema.')
+            .toString(),
+        codigo: corpo['codigo']?.toString(),
+        empresas: empresas,
+      );
+    } catch (e) {
+      debugPrint('>>> [LicencaInstalacao] Falha na liberação online: $e');
+      return const RespostaLicencaInstalacao(
+        ok: false,
+        mensagem:
+            'Sem conexão com a nuvem de licenças. Verifique a internet e tente novamente.',
+      );
     }
   }
 

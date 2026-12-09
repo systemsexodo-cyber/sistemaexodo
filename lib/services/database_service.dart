@@ -285,7 +285,7 @@ class DatabaseService {
           ).timeout(d.timeout);
           _ultimoDestinoBom = d;
           // Guarda o endereço no aparelho: a próxima abertura começa por ele.
-          ConfigServidorMobile.salvarUltimoDestino(d.host, d.port);
+          // ConfigServidorMobile.salvarUltimoDestino(d.host, d.port);
           return conn;
         } catch (e) {
           ultimoErro = e;
@@ -2349,11 +2349,22 @@ END;
           servicos JSONB DEFAULT '[]'::jsonb,
           pagamentos JSONB DEFAULT '[]'::jsonb,
           materiais_consumidos JSONB DEFAULT '[]'::jsonb,
+          nfse JSONB,
           empresa_id TEXT NOT NULL DEFAULT '',
           created_at TIMESTAMPTZ DEFAULT NOW(),
           updated_at TIMESTAMPTZ DEFAULT NOW()
         )
       ''');
+      // NFS-e vinculada ao servi�o (jsonb no formato do modelo `Nfse`).
+      //
+      // `ServicoRealizado.toMap()` emite a chave `nfse` e o upsert da nuvem
+      // REJEITA linha com chave sem coluna correspondente - sem esta coluna a
+      // nota n�o era gravada E o servi�o inteiro parava de sincronizar. Fica
+      // garantida no boot porque o cliente instalado n�o recebe a pasta
+      // `scripts/migrations` (mesma l�gica das colunas de `pedidos`).
+      await conn.execute(
+        'ALTER TABLE servicos_realizados ADD COLUMN IF NOT EXISTS nfse JSONB;',
+      );
       await conn.execute(
         'CREATE INDEX IF NOT EXISTS idx_servicos_realizados_empresa_id ON servicos_realizados(empresa_id);',
       );

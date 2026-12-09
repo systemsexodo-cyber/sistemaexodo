@@ -100,6 +100,10 @@ class _AdicionarEmpresaPageState extends State<AdicionarEmpresaPage> {
   final _comandaFonteCorpoController = TextEditingController(text: '9.0');
   final _comandaFonteStatusController = TextEditingController(text: '8.0');
   bool _comandaNegrito = true;
+  // Prazo padrão (dias) da validade dos orçamentos. 0 = sem validade.
+  final _orcamentoValidadeController = TextEditingController(text: '7');
+  // Observação que sai no rodapé do orçamento (proposta comercial).
+  final _orcamentoObservacaoController = TextEditingController();
   bool _mostrarEnderecoCupom =
       true; // Exibir endereco de entrega no cupom nao fiscal
   // Janela de seleção de impressora (estilo Windows) antes de imprimir
@@ -266,6 +270,11 @@ class _AdicionarEmpresaPageState extends State<AdicionarEmpresaPage> {
         empresa.configuracoes?['comandaFonteCorpo']?.toString() ?? '9.0';
     _comandaFonteStatusController.text =
         empresa.configuracoes?['comandaFonteStatus']?.toString() ?? '8.0';
+    _orcamentoValidadeController.text =
+        empresa.configuracoes?['orcamento_validade_dias']?.toString() ??
+        Empresa.orcamentoValidadeDiasPadrao.toString();
+    _orcamentoObservacaoController.text =
+        empresa.orcamentoObservacao ?? Empresa.orcamentoObservacaoPadrao;
     _comandaNegrito = empresa.configuracoes?['comandaNegrito'] ?? true;
     _mostrarEnderecoCupom =
         empresa.configuracoes?['mostrarEnderecoCupom'] ?? true;
@@ -447,6 +456,7 @@ class _AdicionarEmpresaPageState extends State<AdicionarEmpresaPage> {
     _nfceMargemDireitaController.dispose();
     _nfceFonteEscalaController.dispose();
     _senhaAdminController.dispose();
+    _orcamentoObservacaoController.dispose();
     _limiteDiasOfflineController.dispose();
     _cashbackTaxaController.dispose();
     _cashbackLimiteUsoController.dispose();
@@ -619,6 +629,12 @@ class _AdicionarEmpresaPageState extends State<AdicionarEmpresaPage> {
           'comandaFonteStatus':
               double.tryParse(_comandaFonteStatusController.text.trim()) ?? 8.0,
           'comandaNegrito': _comandaNegrito,
+          // Prazo padrão da validade dos orçamentos (dias). 0 = sem validade.
+          'orcamento_validade_dias':
+              int.tryParse(_orcamentoValidadeController.text.trim()) ??
+              Empresa.orcamentoValidadeDiasPadrao,
+          // Observação do rodapé do orçamento (vazio = texto padrão).
+          'orcamento_observacao': _orcamentoObservacaoController.text.trim(),
           'mostrarEnderecoCupom': _mostrarEnderecoCupom,
           'mostrarDialogoImpressora': _mostrarDialogoImpressora,
           'impressoraSelecionada': _impressoraSelecionada,
@@ -1740,6 +1756,27 @@ class _AdicionarEmpresaPageState extends State<AdicionarEmpresaPage> {
                     setState(() => _mostrarEnderecoCupom = value),
                 activeColor: Colors.orange,
                 contentPadding: EdgeInsets.zero,
+              ),
+              const SizedBox(height: 16),
+              _buildTextField(
+                controller: _orcamentoValidadeController,
+                label: 'Validade padrão do orçamento (dias)',
+                icon: Icons.request_quote,
+                hintText: '7',
+                keyboardType: TextInputType.number,
+                helperText:
+                    'Prazo que já vem preenchido em todo orçamento novo. Use 0 para orçamento sem validade.',
+              ),
+              _buildTextField(
+                controller: _orcamentoObservacaoController,
+                label: 'Observação do orçamento',
+                icon: Icons.notes,
+                hintText: Empresa.orcamentoObservacaoPadrao,
+                keyboardType: TextInputType.multiline,
+                maxLines: 3,
+                helperText:
+                    'Texto impresso no rodapé do orçamento (proposta comercial). '
+                    'Deixe em branco para usar o texto padrão.',
               ),
               const SizedBox(height: 24),
 
@@ -3874,6 +3911,7 @@ class _AdicionarEmpresaPageState extends State<AdicionarEmpresaPage> {
     String? helperText,
     TextInputType? keyboardType,
     int? maxLength,
+    int maxLines = 1,
     bool obscureText = false,
     String? Function(String?)? validator,
   }) {
@@ -3883,6 +3921,7 @@ class _AdicionarEmpresaPageState extends State<AdicionarEmpresaPage> {
         controller: controller,
         keyboardType: keyboardType,
         maxLength: maxLength,
+        maxLines: maxLines,
         validator: validator,
         style: const TextStyle(color: Colors.white),
         obscureText: obscureText,
@@ -3890,6 +3929,7 @@ class _AdicionarEmpresaPageState extends State<AdicionarEmpresaPage> {
           labelText: label,
           hintText: hintText,
           helperText: helperText,
+          alignLabelWithHint: maxLines > 1,
           prefixIcon: Icon(icon, color: Colors.white70),
           filled: true,
           fillColor: Colors.white.withOpacity(0.1),

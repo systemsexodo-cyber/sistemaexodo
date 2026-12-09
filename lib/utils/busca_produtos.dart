@@ -107,6 +107,48 @@ class BuscaProdutos {
     if (termosBusca.isEmpty) return 0;
     final nome = normalizar(produto.nome);
     final nomePalavras = nome.split(' ');
+
+    // ── Atalho: busca orientada a código ──────────────────────────────────
+    // Se a consulta é um número puro (ex: "4315") ou começa com padrão de
+    // código (ex: "cod-4315", "prd-01"), verificamos o código ANTES do nome
+    // para que "COD-4315" apareça muito acima de qualquer produto cujo nome
+    // contenha "4315" por coincidência.
+    final ehConsultaCodigo = consultaNormalizada.isNotEmpty &&
+        (RegExp(r'^[0-9]+$').hasMatch(consultaNormalizada) ||
+         RegExp(r'^[a-z]{2,5}-').hasMatch(consultaNormalizada));
+
+    if (ehConsultaCodigo && termosBusca.length == 1) {
+      final termoCod = termosBusca.first;
+      final codigoNorm = normalizar(produto.codigo ?? '');
+      final codigoNumeros = codigoNorm.replaceAll(RegExp(r'[^0-9]'), '');
+      final termNumeros = termoCod.replaceAll(RegExp(r'[^0-9]'), '');
+
+      // Match exato de código (máxima prioridade)
+      if (codigoNorm == termoCod ||
+          codigoNorm == 'cod $termoCod' ||
+          (termNumeros.isNotEmpty && codigoNumeros == termNumeros)) {
+        return 2000;
+      }
+      // Código começa com o termo (alta prioridade)
+      if (codigoNorm.startsWith(termoCod) ||
+          codigoNorm.startsWith('cod $termoCod') ||
+          (termNumeros.length >= 2 && codigoNumeros.startsWith(termNumeros))) {
+        return 1500;
+      }
+      // Código contém o termo
+      if (codigoNorm.contains(termoCod) ||
+          (termNumeros.length >= 3 && codigoNumeros.contains(termNumeros))) {
+        return 1200;
+      }
+      // Verifica também nos códigos de barras
+      for (final barras in produto.todosCodigosBarras) {
+        final barrasNorm = normalizar(barras);
+        if (barrasNorm == termoCod || barrasNorm.startsWith(termoCod)) {
+          return 1800;
+        }
+      }
+    }
+
     String? extras;
     var nota = 0;
 

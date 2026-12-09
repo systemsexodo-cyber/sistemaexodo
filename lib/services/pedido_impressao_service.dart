@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:pdf/pdf.dart';
 import 'package:printing/printing.dart';
@@ -7,6 +9,7 @@ import '../models/pedido.dart';
 import 'auth_service.dart';
 import 'data_service.dart';
 import 'pedido_pdf_service.dart';
+import 'whatsapp_service.dart';
 
 /// Ações de impressão de pedidos/serviços.
 ///
@@ -102,6 +105,21 @@ class PedidoImpressaoService {
                   imprimirPedido(context, pedido, termico: true, forcarPreview: true);
                 },
               ),
+              const Divider(),
+              ListTile(
+                leading: const Icon(
+                  Icons.chat,
+                  color: Color(0xFF25D366),
+                  size: 32,
+                ),
+                title: const Text('Enviar pelo WhatsApp'),
+                subtitle: const Text('Manda o PDF com o resumo do documento'),
+                contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                onTap: () {
+                  Navigator.pop(dialogContext);
+                  enviarWhatsApp(context, pedido);
+                },
+              ),
             ],
           ),
         ),
@@ -185,6 +203,158 @@ class PedidoImpressaoService {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text('Erro ao gerar PDF: $e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    }
+  }
+
+  /// Envia o documento (orçamento ou pedido) pelo WhatsApp.
+  ///
+  /// Com a API do WhatsApp da empresa configurada e conectada, o PDF sai
+  /// direto para o cliente. Sem a API, abre o compartilhamento do sistema com
+  /// o mesmo PDF — no celular é só escolher o WhatsApp.
+  static Future<void> enviarWhatsApp(
+    BuildContext context,
+    Pedido pedido,
+  ) async {
+    final empresa = _empresa(context);
+    if (empresa == null) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Nenhuma empresa selecionada'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+      return;
+    }
+
+    final controller = TextEditingController(
+      text: pedido.clienteTelefone ?? '',
+    );
+    final numero = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF1E1E2E),
+        title: Text(
+          'Enviar ${pedido.ehOrcamento ? 'orçamento' : 'pedido'} pelo WhatsApp',
+        ),
+        content: TextField(
+          controller: controller,
+          keyboardType: TextInputType.phone,
+          style: const TextStyle(color: Colors.white),
+          decoration: const InputDecoration(
+            labelText: 'WhatsApp do cliente (DDD + número)',
+            labelStyle: TextStyle(color: Colors.white70),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Cancelar'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(dialogContext, controller.text.trim()),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFF25D366),
+            ),
+            child: const Text('Enviar'),
+          ),
+        ],
+      ),
+    );
+    if (numero == null) return;
+    if (!context.mounted) return;
+
+    final nomeArquivo =
+        '${pedido.ehOrcamento ? 'Orcamento' : 'Pedido'}_${pedido.numero.replaceAll(RegExp(r'[^0-9A-Za-z_-]'), '_')}.pdf';
+
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => const Center(
+        child: Card(
+          child: Padding(
+            padding: EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                CircularProgressIndicator(color: Color(0xFF25D366)),
+                SizedBox(height: 16),
+                Text('Preparando o PDF...'),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+
+    try {
+      final pdfBytes = await PedidoPDFService.gerarPDF(
+        pedido: pedido,
+        empresa: empresa,
+      );
+      final legenda = PedidoPDFService.resumoWhatsApp(
+        pedido: pedido,
+        empresa: empresa,
+      );
+
+      var enviado = false;
+      final temApi = empresa.whatsappApiUrl != null &&
+          empresa.whatsappApiKey != null &&
+          empresa.whatsappInstanceName != null;
+
+      if (numero.isNotEmpty && temApi) {
+        try {
+          final service = WhatsAppService.fromEmpresa(empresa);
+          if (await service.isConectado()) {
+            enviado = await service.enviarArquivo(
+              numero: numero,
+              base64Content: base64Encode(pdfBytes),
+              fileName: nomeArquivo,
+              caption: legenda,
+            );
+          }
+        } catch (_) {
+          enviado = false;
+        }
+      }
+
+      if (!enviado) {
+        // Sem API conectada: compartilha o PDF pelo sistema (WhatsApp, e-mail).
+        await Printing.sharePdf(bytes: pdfBytes, filename: nomeArquivo);
+      }
+
+      if (context.mounted) {
+        try {
+          Navigator.of(context, rootNavigator: true).pop();
+        } catch (_) {
+          // O diálogo de carregamento já havia sido fechado
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              enviado
+                  ? 'Documento enviado pelo WhatsApp!'
+                  : 'PDF pronto: escolha o WhatsApp para enviar.',
+            ),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } catch (e) {
+      if (context.mounted) {
+        try {
+          Navigator.of(context, rootNavigator: true).pop();
+        } catch (_) {
+          // O diálogo de carregamento já havia sido fechado
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Erro ao enviar pelo WhatsApp: $e'),
             backgroundColor: Colors.red,
           ),
         );

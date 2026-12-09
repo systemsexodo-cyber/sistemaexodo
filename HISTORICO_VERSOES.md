@@ -69,3 +69,7 @@ Cada entrada é escrita quando você publica uma versão pelo sistema.
 ## 1.0.91 — 22/11/2026 12:06
 - destino: TODAS as empresas
 - Correções e melhorias gerais de estabilidade.
+
+## 1.0.93 — 08/12/2026 21:50
+- destino: TODAS as empresas
+- (sem detalhes informados)

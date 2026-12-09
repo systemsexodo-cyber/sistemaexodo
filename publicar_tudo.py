@@ -239,13 +239,12 @@ def rodar(comando, descricao):
     log(f"▶ {descricao}")
     log(f"  $ {' '.join(comando)}")
     try:
-        processo = subprocess.run(
+        processo = subprocess.Popen(
             comando,
             cwd=BASE_DIR,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
         )
     except FileNotFoundError:
         return False, (
@@ -256,7 +255,26 @@ def rodar(comando, descricao):
                 else ""
             )
         )
-    saida = (processo.stdout or "") + (processo.stderr or "")
+    saida_bytes = bytearray()
+    try:
+        while True:
+            pedaco = processo.stdout.read(4096)
+            if not pedaco:
+                break
+            saida_bytes.extend(pedaco)
+            try:
+                texto = pedaco.decode("utf-8", errors="replace")
+            except Exception:
+                texto = pedaco.decode("cp1252", errors="replace")
+            sys.stdout.write(texto)
+            sys.stdout.flush()
+    finally:
+        try:
+            processo.stdout.close()
+        except Exception:
+            pass
+    processo.wait()
+    saida = saida_bytes.decode("utf-8", errors="replace")
     if processo.returncode != 0:
         ultimas = "\n".join(saida.strip().splitlines()[-15:])
         return False, f"{descricao} falhou (código {processo.returncode}):\n{ultimas}"

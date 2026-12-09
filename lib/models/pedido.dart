@@ -32,6 +32,7 @@ class Pedido {
   final List<PagamentoPedido> pagamentos; // Formas de pagamento do pedido
   final List<ItemMaterial> materiaisConsumidos; // Materiais consumidos nos serviços (histórico)
   final DeliveryInfo? deliveryInfo; // Informações de entrega
+  final DateTime? validadeOrcamento; // Prazo de validade do orçamento (quando pedido é um orçamento)
   final DateTime createdAt;
   final DateTime updatedAt;
   final String? senha; // Senha de atendimento/fila do pedido
@@ -65,6 +66,7 @@ class Pedido {
     List<PagamentoPedido>? pagamentos,
     List<ItemMaterial>? materiaisConsumidos,
     this.deliveryInfo,
+    this.validadeOrcamento,
     DateTime? createdAt,
     DateTime? updatedAt,
     this.senha,
@@ -106,6 +108,16 @@ class Pedido {
       return total - descontoTotal + acrescimoTotal - descontoPagamentos + acrescimoPagamentos;
     }
     return totalComDesconto;
+  }
+
+  /// Documento é uma PROPOSTA (orçamento), não uma venda fechada.
+  ///
+  /// O pedido gerado a partir de um serviço/orçamento carrega o status
+  /// "Orçamento"; é isso que a impressão usa para trocar o título do
+  /// documento e mostrar data/validade da proposta.
+  bool get ehOrcamento {
+    final situacao = status.trim().toLowerCase();
+    return situacao.startsWith('orçamento') || situacao.startsWith('orcamento');
   }
 
   // Quantidade total de itens
@@ -234,6 +246,7 @@ class Pedido {
       deliveryInfo: getMap('deliveryInfo', 'delivery_info') != null
           ? DeliveryInfo.fromMap(getMap('deliveryInfo', 'delivery_info')! as Map<String, dynamic>)
           : null,
+      validadeOrcamento: DateParser.parse(map['validadeOrcamento'] ?? map['validade_orcamento']),
       createdAt: getDate('createdAt', 'created_at', DateTime.now()),
       updatedAt: getDate('updatedAt', 'updated_at', DateTime.now()),
       senha: getStr('senha', 'senha'),
@@ -269,6 +282,7 @@ class Pedido {
       'pagamentos': pagamentos.map((p) => p.toMap()).toList(),
       'materiais_consumidos': materiaisConsumidos.map((m) => m.toMap()).toList(),
       'delivery_info': deliveryInfo?.toMap(),
+      'validade_orcamento': validadeOrcamento?.toUtc().toIso8601String(),
       'created_at': createdAt.toIso8601String(),
       'updated_at': updatedAt.toIso8601String(),
       'senha': senha,
@@ -303,6 +317,7 @@ class Pedido {
     List<PagamentoPedido>? pagamentos,
     List<ItemMaterial>? materiaisConsumidos,
     DeliveryInfo? deliveryInfo,
+    DateTime? validadeOrcamento,
     DateTime? createdAt,
     DateTime? updatedAt,
     String? senha,
@@ -339,6 +354,7 @@ class Pedido {
       pagamentos: pagamentos ?? this.pagamentos,
       materiaisConsumidos: materiaisConsumidos ?? this.materiaisConsumidos,
       deliveryInfo: deliveryInfo ?? this.deliveryInfo,
+      validadeOrcamento: validadeOrcamento ?? this.validadeOrcamento,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? DateTime.now(),
       senha: senha ?? this.senha,

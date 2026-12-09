@@ -11,6 +11,7 @@ import '../models/pet.dart';
 import 'package:flutter/material.dart';
 import '../services/data_service.dart';
 import '../services/impressao_service.dart';
+import '../utils/endereco_pedido.dart';
 
 /// Serviço para geração de PDF de agendamento de serviço
 class AgendamentoPdfService {
@@ -623,7 +624,14 @@ class AgendamentoPdfService {
                       _buildLinhaInfo('Telefone', pedido.clienteTelefone!),
                     if (pedido.clienteTelefone != null) pw.SizedBox(height: 10),
                     if (pedido.clienteEndereco != null)
-                      _buildLinhaInfo('Endereço', pedido.clienteEndereco!),
+                      _buildLinhaInfo(
+                        'Endereço',
+                        EnderecoPedido.montar(
+                              pedido.clienteEndereco,
+                              EnderecoPedido.clienteDoPedido(pedido),
+                            ) ??
+                            pedido.clienteEndereco!,
+                      ),
                     if (pedido.clienteEndereco != null) pw.SizedBox(height: 10),
                     _buildLinhaInfo('Total', _formatarMoeda(pedido.total)),
                   ],

@@ -133,25 +133,26 @@ nomes estáveis (trocar o nome cria uma instância nova e exige novo QR).
 ## Atendente virtual (IA local)
 
 O servico `bot` (`bot/bot.py`, container `evo_bot`) recebe o webhook
-`MESSAGES_UPSERT` da Evolution e responde usando o **Ollama da maquina
-Windows** — nenhuma API paga e nenhum dado do cliente sai do computador da
-loja.
+`MESSAGES_UPSERT` da Evolution e responde usando o **Ollama que roda na propria
+VM** (container `exodo_ollama`, projeto `~/ollama`) — nenhuma API paga e nenhum
+dado do cliente sai do computador da loja.
 
 ```
 WhatsApp -> Evolution (VM) -> evo_bot (rede evolution-net)
                                       |
-                                      +-> Ollama 10.0.2.2:11434 (modelo `eobicho`)
+                                      +-> Ollama http://ollama:11434 (modelo `eobicho`)
                                       +-> banco exodo_db 10.0.2.2:5432 (somente leitura)
                                       +-> Evolution /message/sendText
 ```
 
-- `10.0.2.2` e o loopback do host dentro do NAT do VirtualBox: o Ollama fica
-  escutando so em `127.0.0.1` e mesmo assim a VM o alcanca.
-- O modelo `eobicho` (base `llama3.2:3b`) usa `num_gpu 0` (a GTX 1050 tem so 2 GB
-  de VRAM; com offload o modelo cai para 2,4 tok/s), `temperature 0.1`, `seed 42`,
-  `top_p 0.8`, `top_k 20`, `repeat_penalty 1.15`, `num_predict 90`, `num_ctx 3072`
-  e `keep_alive 24h`. O modelo nao é fine-tunado: ele apenas redige, usando dados
-  reais trazidos do banco/arquivo.
+- O Ollama **nao** esta mais no Windows: virou container na VM (`deploy/ollama/`),
+  sem porta publicada, e o bot o alcanca pelo nome do servico dentro da rede
+  `evolution-net`. Antes era `10.0.2.2:11434` (loopback do host no NAT).
+- O modelo `eobicho` (base `llama3.2:3b`) roda em CPU (`num_gpu 0`; a VM nao tem
+  GPU), com os parametros do Modelfile em `deploy/ollama/Modelfile.eobicho`. O bot
+  manda os seus em cada requisicao (`BOT_NUM_CTX=3072`, `BOT_NUM_PREDICT=90`,
+  `BOT_TEMPERATURE=0.1`) e `keep_alive 24h`. O modelo nao é fine-tunado: ele apenas
+  redige, usando dados reais trazidos do banco/arquivo.
 - Warmup: um ping a cada `BOT_WARMUP_INTERVAL` s mantém o modelo carregado (cold
   start custa 20–30 s).
 - O bot **nao responde** grupo, status, broadcast, nem mensagem sem texto
@@ -347,6 +348,68 @@ curl -s -X POST -H "Content-Type: application/json" -H "x-bot-token: $TOKEN" \
   http://127.0.0.1:8097/chat
 ```
 
+### Venda do inicio ao fim (pedido pelo WhatsApp)
+
+Antes o bot respondia preco e disponibilidade, mas nao tinha compra: o cliente via
+"Quer algum desses?", respondia **"sim"** e caia em *"Por aqui eu ajudo com produtos
+e servicos... quem pode te responder e a equipe"* — a venda morria ali, sem
+quantidade, sem entrega e sem pagamento.
+
+Agora a confirmacao abre um pedido guiado, guardado por `BOT_VENDA_TTL` (padrao
+**1800** s = 30 min). Vale o mesmo para quem chega dizendo que **quer fazer um pedido**
+("fazer o pedido", "pedido novo", "estou fazendo um pedido", "vou pedir"): o bot pega o
+item que acabou de oferecer (sem pedir o numero do pedido — isso era consulta de status)
+e ja pergunta a quantidade;
+
+1. **quantidade** — "Quanto voce quer de Special Dog Kg Carne? Pode mandar em quilos";
+   aceita `2`, `2 kg`, `500 g` (vira 0,5 kg) e `meio quilo`; produto com **kg** no nome
+   e vendido por peso e o total e o preco do cadastro x quilos pedidos;
+2. **retirada ou entrega** — entrega pede o endereco completo antes de seguir;
+3. **pagamento** — usa `formas_pagamento` do `negocio.json`; quando o cliente escolhe
+   **pix**, o bot envia a chave (`negocio.json` → `venda.chave_pix` ou `BOT_CHAVE_PIX`);
+4. **resumo** — item, quantidade, total calculado, entrega, pagamento e Pix. O pedido
+   entra no log com origem `venda` (aparece no app em Bot → Perguntas) **e é gravado
+   na tabela `pedidos`**: nasce com número `PED-0001`, status `Pendente`, origem
+   `WhatsApp` e operador `Bot WhatsApp`, então a equipe vê na **tela de Pedidos** do
+   app e segue o fluxo normal (separar, receber, entregar).
+
+Para gravar o pedido no banco o bot precisa de `BOT_PEDIDOS_DSN` (o mesmo banco da
+loja, agora com permissão de escrita) e de `BOT_EMPRESA_ID`. `BOT_PEDIDOS_GRAVAR=0`
+desliga a gravação e volta a deixar o pedido só no log. O número é gerado dentro de uma
+transação com `pg_advisory_xact_lock`, então dois pedidos simultâneos não saem com o
+mesmo `PED-`. Se o banco falhar, o resumo vai ao cliente **sem número** (o bot nunca
+promete um pedido que não existe) e a equipe registra na mão; o erro fica no log.
+
+Regras que fazem o fluxo nao sair dos trilhos:
+
+- so abre pedido quando a mensagem e **so** a confirmacao ("sim", "quero", "pode ser",
+  "manda", "fechado", "sim esse mesmo vou querer", "esse mesmo"): "sim, mas quanto
+  custa o banho?" continua sendo pergunta;
+- o item e o **ultimo oferecido** pela lista ou o que a resposta anterior citou — por
+  isso "sim" depois de "O Special Dog Kg esta por R$ 8,90, deseja adquirir?" vira
+  pedido do item certo;
+- lista com **um** item e resposta do tipo "quero essa racao", "quero essa", "vou
+  querer ela": abre a compra desse item (antes a busca do catalogo rodava primeiro e
+  devolvia a lista inteira de novo, sem a venda comecar). "quero racao de gato" nao
+  compra o potinho do peixe que esta na tela: a especie/escolha tem que casar;
+- com varios itens oferecidos e nenhum destacado, o bot nao chuta: segue a conversa
+  normal ate o cliente dizer qual quer;
+- o cliente pode responder **o nome do produto da lista** ("magnus todo dia carne")
+  em vez de "sim": o bot reconhece o item que ele mesmo ofereceu e ja abre o pedido
+  (pergunta a quantidade). Nome incompleto ("magnus cat", "magnus") devolve so as
+  opcoes daquela lista, com preco, e pede qual — antes caia em *"Por aqui eu ajudo
+  com produtos e servicos..."* e a venda morria ali;
+- **produto zerado no estoque nao abre pedido**: mesmo com o cliente respondendo
+  "sim", o bot avisa que esta em falta (`venda.sem_estoque`) e nao inicia a sessao;
+  se o estoque zerar no meio do pedido, a compra tambem e encerrada;
+- quantidade acima do estoque nao passa: o bot diz quanto tem e pede de novo;
+- **"qual o status do meu pedido?" continua funcionando** durante o pedido em
+  andamento (vai para a consulta de pedidos e a sessao fica guardada para o cliente
+  retomar de onde parou);
+- "nao quero", "deixa", "cancela" encerram o pedido com uma resposta propria;
+- texto de cada etapa (incluindo o de cancelamento) e editavel em `negocio.json` →
+  `venda`, sem reiniciar o container.
+
 ### Precos: de onde saem e como conferir
 
 O bot **nunca digita um preco**: ele copia da tabela `produtos` (mesmo banco que o
@@ -373,6 +436,25 @@ Regras que garantem isso:
   em bloco corrido ninguem acha o preco do item que quer;
 - a lista mostra ate `BOT_CATALOGO_MAX` itens (padrao **10**) e, quando o cadastro tem
   mais opcoes parecidas, diz quantas ficaram de fora e pede marca/tamanho;
+- quando o cliente pede **todas** as opcoes, a lista vai ate `BOT_CATALOGO_MAX_TUDO`
+  (padrao **60**) em vez de cortar nos 10;
+- tamanho e comparado em gramas: "special dog de 20 kilos" so devolve o que tem
+  20 kg no nome (sache de 100 g e o "Special Dog Kg" sem peso ficam fora);
+- "e de 15 kg?" na mensagem seguinte aproveita a marca da busca anterior (memoria
+  curta de `BOT_CONTEXTO_SEG`, padrao **600** s) e troca o peso, sem misturar 15 e 20;
+- "qual a racao mais barata?" sem dizer o pet pergunta a especie antes de listar, e
+  "mais barata/mais cara para cachorro" ordena pelo preco do cadastro (nao pela
+  posicao da palavra no nome);
+- "tem promocao hoje?" lista quem esta com desconto **valido** no cadastro e, se
+  nenhum item estiver em promocao, diz isso em vez de listar produto com "Promocao"
+  no nome;
+- estoque do cadastro: com `BOT_USAR_ESTOQUE=1` (padrao) item zerado aparece com
+  "(em falta)" e a venda dele nao abre; com `BOT_USAR_ESTOQUE=0` o bot nao menciona
+  falta em nenhum texto (lista, contexto do modelo e pedido) e vende normalmente;
+- "qual racao voces recomendam para filhote?" e pergunta de produto: lista as opcoes
+  de filhote. So dose/quantidade ("quanto dar por dia") vai para a equipe;
+- comparacao entre marcas ("diferenca entre special dog e golden") nao e respondida
+  pelo modelo: vai para a equipe, para nao inventar vantagem de marca;
 - se a IA escrever qualquer numero que nao esteja na lista de produtos que ela
   recebeu, a resposta vira `BOT_FALLBACK` (vale para "R$ 60", "60 reais" e "60").
 
@@ -420,6 +502,11 @@ botao para testar de novo no chat.
 | `BOT_EXTRA_INFO` | vazio | UNICO lugar de onde o modelo pode tirar horario, endereco, pagamento e servicos. |
 | `BOT_FALLBACK` | "Vou confirmar..." | O que o cliente recebe quando o dado nao existe. |
 | `BOT_INTRO` | frase de assistente | Aviso junto da primeira resposta de cada contato (a cada 12 h). |
+| `BOT_CHAVE_PIX` | vazio | Chave Pix enviada quando o cliente escolhe pix no pedido (ou `venda.chave_pix` no `negocio.json`). |
+| `BOT_VENDA_TTL` | `1800` | Segundos que um pedido em andamento fica guardado antes de expirar. |
+| `BOT_PEDIDOS_GRAVAR` | `1` | Grava o pedido fechado na tabela `pedidos` (precisa de `BOT_PEDIDOS_DSN` com escrita e `BOT_EMPRESA_ID`). `0` volta a deixar só no log. |
+| `BOT_OPERADOR` | `Bot WhatsApp` | Nome que aparece como operador do pedido criado pelo bot. |
+| `BOT_USAR_ESTOQUE` | `1` | `1` respeita o estoque do cadastro: item zerado sai com "(em falta)" e a venda dele não abre. `0` = loja sem controle de estoque: o bot **nunca** fala de falta e vende qualquer item do catálogo. |
 
 ### Por que existe bloqueio no codigo
 
@@ -488,6 +575,7 @@ que é o necessário para o app web.
 | QR nunca aparece | instância criada mas não conectada: confira os logs da API |
 | Funciona na loja e não fora | Funnel/NAT caíram após reboot: veja `logs/evolution.log` |
 | `Not allowed by CORS` | `CORS_ORIGIN` foi trocado de `*` para uma lista |
+| Respostas caindo em `erro_ollama` | `exodo_ollama` parado ou `BOT_OLLAMA_URL` errado: `docker ps`, `docker compose -f ~/ollama/docker-compose.yaml up -d` |
 
 Teste rápido de fora da rede:
 

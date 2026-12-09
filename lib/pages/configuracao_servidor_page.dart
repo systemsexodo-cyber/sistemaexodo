@@ -41,6 +41,7 @@ class _ConfiguracaoServidorPageState extends State<ConfiguracaoServidorPage> {
   bool _detectando = false;
 
   late final TextEditingController _host;
+  late final TextEditingController _nomePcCtrl;
   late final TextEditingController _porta;
   late final TextEditingController _banco;
   late final TextEditingController _usuario;
@@ -58,6 +59,7 @@ class _ConfiguracaoServidorPageState extends State<ConfiguracaoServidorPage> {
 
   /// Modo de conexão escolhido: automático, somente LAN ou somente nuvem.
   String _modo = ConfigServidorMobile.modoAuto;
+  String _nomePc = '';
   bool _testando = false;
   bool _testandoNuvem = false;
   bool _salvando = false;
@@ -70,6 +72,7 @@ class _ConfiguracaoServidorPageState extends State<ConfiguracaoServidorPage> {
   void initState() {
     super.initState();
     _host = TextEditingController(text: EnvConfig.dbHost);
+    _nomePcCtrl = TextEditingController();
     _porta = TextEditingController(text: '${EnvConfig.dbPort}');
     _banco = TextEditingController(text: EnvConfig.dbName);
     _usuario = TextEditingController(text: EnvConfig.dbUser);
@@ -496,6 +499,13 @@ class _ConfiguracaoServidorPageState extends State<ConfiguracaoServidorPage> {
                 dica: '192.168.0.107',
                 teclado: TextInputType.text,
               ),
+              const SizedBox(height: 6),
+              _campo(
+                controller: _nomePcCtrl,
+                rotulo: 'Nome do computador',
+                dica: 'Ex.: PC-Caixa-1 ou CAIXA-PDV',
+                teclado: TextInputType.text,
+              ),
               const SizedBox(height: 14),
               _campo(
                 controller: _porta,
@@ -525,6 +535,15 @@ class _ConfiguracaoServidorPageState extends State<ConfiguracaoServidorPage> {
               const SizedBox(height: 14),
               if (_status != null) ...[
                 _avisoStatus(_status!, _ok),
+                const SizedBox(height: 6),
+                // Mostrar nome do computador quando descoberto
+                if (_nomePcCtrl.text.isNotEmpty) ...[
+                  Text(
+                    'Este PC se chama: ${_nomePcCtrl.text}',
+                    style: TextStyle(color: Colors.white54, fontSize: 11),
+                  ),
+                  const SizedBox(height: 6),
+                ],
                 const SizedBox(height: 14),
               ],
               Row(

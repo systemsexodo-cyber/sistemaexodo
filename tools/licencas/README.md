@@ -45,20 +45,30 @@ continua sendo pela nuvem.
 
 ## Código curto de liberação offline (EXO-OFF-XXXXXX-XXXXXX)
 
-Quando a nuvem de licenças não responde e não dá para mandar arquivo, gere um
-código curto. Ele é preso ao ID do computador e vale no máximo 30 dias:
+Quando o cliente está sem internet (ou a nuvem de licenças não responde) e não
+dá para mandar arquivo, gere um código curto. Ele é preso ao ID do computador e
+vale até o fim de um dia, no máximo 30 dias à frente:
 
 ```bash
+# casando com o vencimento da mensalidade (recomendado)
+node tools/licencas/gerar_codigo_offline.js <ID_DO_COMPUTADOR> --ate 2026-12-11
+
+# ou por quantidade de dias
 node tools/licencas/gerar_codigo_offline.js <ID_DO_COMPUTADOR> 30
 ```
 
 1. O cliente copia o **ID deste computador** da tela de ativação e envia ao suporte.
 2. O suporte roda o comando e recebe algo como `EXO-OFF-02F9NR-H3HWV8`.
-3. O cliente cola o código no campo **Código de ativação** e toca em **ATIVAR ESTE COMPUTADOR**.
+3. O cliente cola o código no campo **Código de ativação** e toca em **ATIVAR COM CÓDIGO** (ou **LIBERAR COM CÓDIGO**, quando já venceu — o campo aparece nos dois casos).
 
 O código não consulta a nuvem e também funciona em *Sem internet? Aplicar
 licença offline*. O app confere o MAC, o computador e o vencimento; o código
 fica gravado nas preferências e o gate de boot o aceita até a data impressa.
+
+`--ate` recebe o **dia do vencimento** (o mesmo que a liberação online usa): o
+código vale até o fim desse dia, então a licença offline termina junto com a
+mensalidade em vez de ganhar 30 dias livres. Datas além de 30 dias são
+recusadas porque o validador do app recusa licença com prazo maior.
 
 > **Atenção:** o segredo do MAC está embutido no aplicativo. Quem extrair esse
 > segredo do executável consegue gerar códigos para qualquer computador. Use o
@@ -107,20 +117,45 @@ com `--sql`). Sem ele o setup não ativa um computador novo, então copiar a
 pasta do sistema para outro PC não libera o uso. A função da nuvem confere o
 código, consome antes de emitir a licença e amarra o computador ao `machine_id`.
 
-### Prender o código a um computador
+### Prender o código a um computador (obrigatório)
 
-Por padrão o código **não** tem computador de destino: ele vale para qualquer
-PC (o primeiro a ativar consome). Para o código só valer naquela máquina,
-informe o **ID DESTE COMPUTADOR** exibido na tela de ativação do cliente:
+Todo código de ativação pertence a **um** computador: informe sempre o **ID
+DESTE COMPUTADOR** exibido na tela de ativação do cliente.
 
 ```bash
-node tools/licencas/gerar_codigos_ativacao.js --quantidade 1 --empresa <uuid> --maquina <64 hex>
+node tools/licencas/gerar_codigos_ativacao.js --maquina <64 hex> --empresa <uuid>
 ```
 
-Com `--maquina`, qualquer outro computador recebe `403 codigo_outra_maquina`
-("Este código foi emitido para outro computador"). Exige a migração
+`--maquina` é obrigatório (o gerador e o portal recusam sem ele). Com o ID
+gravado em `machine_id`, qualquer outro computador recebe
+`403 codigo_outra_maquina` ("Este código foi emitido para outro computador"),
+e código sem vínculo recebe `403 codigo_sem_maquina`. Exige a migração
 `scripts/migrations/023_codigos_ativacao_maquina.sql` aplicada na nuvem **antes**
 de publicar a função `licenca-instalacao`.
+
+## Pedido de renovação do cliente (sem o cliente ligar)
+
+Quando a licença de 30 dias vence, a tela de ativação mostra o botão
+**Solicitar renovação ao suporte**. Ele manda o ID do computador para a nuvem:
+
+- se a mensalidade da competência estiver paga, a licença é renovada na hora;
+- se não, o pedido fica na fila `licencas_renovacao_pedidos` (migração `024`).
+
+Veja a fila e libere o computador que pediu:
+
+```bash
+node tools/licencas/atender_renovacoes.js                 # lista os pendentes
+node tools/licencas/atender_renovacoes.js --liberar <ID>  # libera um
+node tools/licencas/atender_renovacoes.js --liberar-todos # libera a fila
+```
+
+A liberação grava um código `EXO-OFF-XXXXXX-XXXXXX` preso ao ID daquela
+máquina (mesmo formato da seção anterior). O cliente só precisa tocar de novo
+em **Solicitar renovação** para o app buscar e aplicar o código — nada de
+digitar. Em qualquer outro computador o código não vale.
+
+O utilitário precisa de `SUPABASE_URL` e da chave de serviço no `.env` do
+projeto (as mesmas usadas por `gerar_codigos_ativacao.js`).
 
 ## Limitação desta etapa
 A licença emergencial, a de instalação e o código de ativação por venda estão

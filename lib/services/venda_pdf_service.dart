@@ -8,6 +8,7 @@ import '../models/venda_balcao.dart';
 import '../models/empresa.dart';
 import '../models/forma_pagamento.dart';
 import 'impressao_service.dart';
+import '../utils/item_impressao.dart';
 
 /// Serviço para geração de PDF de venda
 class VendaPDFService {
@@ -348,7 +349,8 @@ class VendaPDFService {
                       crossAxisAlignment: pw.CrossAxisAlignment.start,
                       children: [
                         pw.Text(
-                          item.nome,
+                          // "Diversos teste" do PDV sai no papel como "teste".
+                          ItemImpressao.descricao(item.nome),
                           style: pw.TextStyle(
                             fontSize: 9,
                             fontWeight: pw.FontWeight.bold,
@@ -1334,7 +1336,8 @@ class VendaPDFService {
               crossAxisAlignment: pw.CrossAxisAlignment.start,
               children: [
                 pw.Text(
-                  item.nome,
+                  // "Diversos teste" do PDV sai no papel como "teste".
+                  ItemImpressao.descricao(item.nome),
                   style: pw.TextStyle(fontSize: fontSizeCorpo, fontWeight: usarNegrito ? pw.FontWeight.bold : pw.FontWeight.normal),
                 ),
                 pw.SizedBox(height: 2),

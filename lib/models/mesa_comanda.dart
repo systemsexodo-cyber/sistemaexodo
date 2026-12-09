@@ -597,6 +597,14 @@ String _normalizarNumeroMesaComanda(String valor) {
   return bruto;
 }
 
+/// Chave de agrupamento do número.
+///
+/// Dois registros com a mesma chave são a MESMA mesa física (mesmo número),
+/// mesmo que tenham chegado com ids diferentes de outro aparelho/nuvem.
+/// Retorna string vazia quando o texto não tem nada aproveitável.
+String chaveNumeroMesaComanda(String valor) =>
+    _normalizarNumeroMesaComanda(valor);
+
 /// Indica se dois números de mesa/comanda representam a mesma mesa física.
 bool numeroMesaComandaIgual(String a, String b) {
   final normalizadoA = _normalizarNumeroMesaComanda(a);

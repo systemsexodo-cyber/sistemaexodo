@@ -8,6 +8,7 @@ import '../models/servico_realizado.dart';
 import '../models/forma_pagamento.dart';
 import '../theme.dart';
 import 'lancar_servico_page.dart';
+import 'receber_servico_page.dart';
 import 'agenda_servicos_page.dart';
 import 'pdv_page.dart';
 import 'clientes_servicos_page.dart';
@@ -193,140 +194,19 @@ class _ServicosPageState extends State<ServicosPage>
     if (mounted) setState(() {});
   }
 
-  /// Recebe o serviço: quita as parcelas pendentes ou o valor total.
+  /// Abre a tela de recebimento (total ou parcial) do serviço.
   Future<void> _abrirRecebimento(ServicoRealizado servico) async {
-    final dataService = Provider.of<DataService>(context, listen: false);
-
-    if (servico.pagamentos.isEmpty) {
-      final tipo = await _escolherFormaPagamento();
-      if (tipo == null) return;
-      await dataService.receberServicoTotal(servico.id, tipo: tipo);
-    } else {
-      final opcao = await showDialog<String>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          backgroundColor: const Color(0xFF1E1E2E),
-          title: Text('Receber ${servico.numero}'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                'Falta receber: ${_moeda.format(servico.valorPendente)}',
-                style: const TextStyle(color: Colors.orangeAccent),
-              ),
-              const SizedBox(height: 12),
-              for (final pag in servico.pagamentos.where((p) => !p.recebido))
-                ListTile(
-                  leading: Icon(pag.tipo.icone, color: pag.tipo.cor),
-                  title: Text(
-                    '${pag.tipo.nome}${pag.isParcela ? ' (${pag.descricaoParcela})' : ''}',
-                    style: const TextStyle(color: Colors.white, fontSize: 14),
-                  ),
-                  subtitle: pag.dataVencimento != null
-                      ? Text(
-                          'Vence ${DateFormat('dd/MM/yyyy').format(pag.dataVencimento!)}',
-                          style: TextStyle(
-                            color: pag.isVencida
-                                ? Colors.redAccent
-                                : Colors.white54,
-                            fontSize: 12,
-                          ),
-                        )
-                      : null,
-                  trailing: Text(
-                    _moeda.format(pag.valor),
-                    style: const TextStyle(color: Colors.white70),
-                  ),
-                  onTap: () => Navigator.pop(dialogContext, 'parcela:${pag.id}'),
-                ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Cancelar'),
-            ),
-            ElevatedButton.icon(
-              onPressed: () => Navigator.pop(dialogContext, 'tudo'),
-              icon: const Icon(Icons.payments),
-              label: const Text('Receber tudo'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.green.shade700,
-                foregroundColor: Colors.white,
-              ),
-            ),
-          ],
-        ),
-      );
-
-      if (opcao == null) return;
-      if (opcao == 'tudo') {
-        await dataService.receberServicoTotal(servico.id);
-      } else {
-        await dataService.receberPagamentoServico(
-          servico.id,
-          opcao.replaceFirst('parcela:', ''),
-        );
-      }
-    }
-
-    if (mounted) {
-      setState(() {});
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Recebimento registrado em ${servico.numero}'),
-          backgroundColor: Colors.green,
-          duration: const Duration(seconds: 2),
-        ),
-      );
-    }
+    if (!mounted) return;
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => ReceberServicoPage(servicoId: servico.id),
+      ),
+    );
+    if (mounted) setState(() {});
   }
 
   /// Forma de pagamento para serviços lançados sem pagamento (recebimento avulso).
-  Future<TipoPagamento?> _escolherFormaPagamento() async {
-    TipoPagamento selecionada = TipoPagamento.dinheiro;
-    return showDialog<TipoPagamento>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          backgroundColor: const Color(0xFF1E1E2E),
-          title: const Text('Forma de pagamento'),
-          content: DropdownButtonFormField<TipoPagamento>(
-            initialValue: selecionada,
-            dropdownColor: const Color(0xFF1E1E2E),
-            style: const TextStyle(color: Colors.white),
-            items: TipoPagamento.values
-                .map(
-                  (t) => DropdownMenuItem(
-                    value: t,
-                    child: Row(
-                      children: [
-                        Icon(t.icone, color: t.cor, size: 18),
-                        const SizedBox(width: 8),
-                        Text(t.nome),
-                      ],
-                    ),
-                  ),
-                )
-                .toList(),
-            onChanged: (valor) {
-              if (valor != null) setDialogState(() => selecionada = valor);
-            },
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext),
-              child: const Text('Cancelar'),
-            ),
-            ElevatedButton(
-              onPressed: () => Navigator.pop(dialogContext, selecionada),
-              child: const Text('Receber'),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
 
   /// Aprova o orçamento: vira serviço em aberto (passa a ser recebível de serviço).
   Future<void> _aprovarOrcamento(ServicoRealizado servico) async {

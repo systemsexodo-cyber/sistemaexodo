@@ -1,6 +1,7 @@
 ﻿from decimal import Decimal, ROUND_HALF_UP
 import base64
 import os
+import socket
 import subprocess
 import time
 import logging
@@ -22,6 +23,67 @@ def _get_val(obj, key, default=None):
     if isinstance(obj, dict):
         return obj.get(key, default)
     return getattr(obj, key, default)
+
+# Hosts dos webservices da SEFAZ-SP, usados so no teste de conexao antes de
+# transmitir. O pyNFe monta a URL a partir da UF; aqui basta o host.
+_SEFAZ_SP_WS_HOSTS = {
+    ('SP', 65, True): 'homologacao.nfce.fazenda.sp.gov.br',
+    ('SP', 65, False): 'nfce.fazenda.sp.gov.br',
+    ('SP', 55, True): 'homologacao.nfe.fazenda.sp.gov.br',
+    ('SP', 55, False): 'nfe.fazenda.sp.gov.br',
+}
+
+
+def testar_conexao_sefaz(host, porta=443, timeout=6.0):
+    """Abre um TCP com o host da SEFAZ. Devolve (ok, detalhe).
+
+    Serve para separar dois casos que o app mostrava igual: a SEFAZ rejeitou a
+    nota (XML/cadastro) e a SEFAZ nao foi alcancada (rede). Sem este teste, uma
+    rede bloqueada virava espera de ~60 s e um traceback do Python na tela.
+    """
+    try:
+        with socket.create_connection((host, porta), timeout=timeout):
+            return True, ''
+    except OSError as e:
+        return False, str(e)
+
+
+def _erro_de_rede(exc):
+    """Diz se a excecao veio da rede (SEFAZ fora do ar) e nao da nota.
+
+    O pyNFe entrega as falhas de conexao como `requests.exceptions.*` e as
+    mensagens citam o host da SEFAZ ("Max retries exceeded", "timed out").
+    """
+    tipos = (
+        requests.exceptions.RequestException,
+        socket.timeout,
+        OSError,
+        urllib3.exceptions.HTTPError,
+    )
+    if isinstance(exc, tipos):
+        return True
+    texto = str(exc).lower()
+    sinais = (
+        'timed out', 'timeout', 'max retries', 'connection', 'name resolution',
+        'getaddrinfo', 'failed to resolve', 'eof occurred', 'connection reset',
+        'broken pipe', 'ssl',
+    )
+    return any(s in texto for s in sinais)
+
+
+def _mensagem_sefaz_fora_do_ar(ambiente, detalhe=''):
+    """Mensagem curta para o caixa: a SEFAZ nao respondeu e a nota nao saiu."""
+    msg = (
+        "SEFAZ FORA DO AR\n"
+        f"A SEFAZ nao respondeu ({ambiente}).\n"
+        "A nota NAO foi transmitida. O numero continua reservado.\n"
+        "Espere 5 a 10 minutos e clique em REENVIAR PENDENTES.\n"
+        "Se o erro continuar, teste a internet do celular (hotspot)."
+    )
+    if detalhe:
+        msg += f"\nDetalhe: {str(detalhe)[:200]}"
+    return msg
+
 
 class ComunicacaoSefaz(OriginalComunicacaoSefaz):
     def _post(self, url, xml, timeout=None):
@@ -1548,6 +1610,22 @@ def emitir_nfce_pynfe(req):
             _perf("xml+assinatura prontos")
         except Exception:
             pass
+        # Teste rapido de conexao (so SEFAZ-SP). Se o TCP nao abre, a nota nao
+        # sai: devolve mensagem de rede em vez do traceback do pyNFe.
+        host_ws = _SEFAZ_SP_WS_HOSTS.get(
+            (str(emp.uf or '').strip().upper(), int(modelo_nota or 0), bool(is_homologacao))
+        )
+        ambiente_ws = 'homologacao' if is_homologacao else 'producao'
+        if host_ws:
+            conectado, detalhe = testar_conexao_sefaz(host_ws)
+            if not conectado:
+                print(f"[SEFAZ] Sem conexao com {host_ws}: {detalhe}")
+                return {
+                    "status": "erro",
+                    "sem_conexao": True,
+                    "mensagem": _mensagem_sefaz_fora_do_ar(ambiente_ws, detalhe),
+                }
+
         con = ComunicacaoSefaz(
             uf=emp.uf, 
             certificado=caminho_cert, 
@@ -1561,13 +1639,25 @@ def emitir_nfce_pynfe(req):
         # Em contingencia (tpEmis != 1) o pyNFe usa o webservice de contingencia (SVC/SVRS)
         usar_contingencia = (tp_emis != 1)
         print(f"[NFe] Servico pyNFe={modelo_pynfe} | modelo_nota={modelo_nota} | tpEmis={tp_emis} | contingencia={usar_contingencia}")
-        aut_result = con.autorizacao(
-            modelo=modelo_pynfe,
-            nota_fiscal=xml_assinado,
-            id_lote=1,
-            ind_sinc=1, # SÃ­ncrono
-            contingencia=usar_contingencia
-        )
+        try:
+            aut_result = con.autorizacao(
+                modelo=modelo_pynfe,
+                nota_fiscal=xml_assinado,
+                id_lote=1,
+                ind_sinc=1, # SÃ­ncrono
+                contingencia=usar_contingencia
+            )
+        except Exception as e:
+            # A SEFAZ caiu (ou a rota caiu) entre o teste de conexao e o envio.
+            # Sem este tratamento o app recebia o traceback do Python.
+            if not _erro_de_rede(e):
+                raise
+            print(f"[SEFAZ] Falha de rede ao transmitir: {e}")
+            return {
+                "status": "erro",
+                "sem_conexao": True,
+                "mensagem": _mensagem_sefaz_fora_do_ar(ambiente_ws, e),
+            }
         sucesso = aut_result[0]
         retorno = aut_result[1]
         try:

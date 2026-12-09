@@ -1,0 +1,50 @@
+# Ollama na VM (servidor da IA do atendente virtual).
+#
+# Antes ele rodava no Windows da loja e o bot da VM o alcançava por
+# 10.0.2.2:11434 (loopback do host no NAT do VirtualBox). Agora o modelo roda
+# como container na própria VM: o bot fala com `http://ollama:11434` pela rede
+# `evolution-net` e o PC da loja deixa de ser necessário para o WhatsApp.
+#
+# Nenhuma porta é publicada: só os containers da rede `evolution-net` falam com
+# ele. Para testar da VM, use `docker exec exodo_ollama ollama ...`.
+#
+# Uso:
+#   cd ~/ollama && docker compose up -d
+#   docker exec exodo_ollama ollama pull llama3.2:3b
+#   docker exec exodo_ollama ollama create eobicho -f /tmp/Modelfile.eobicho
+#
+# CPU só: a VM não tem GPU. Os parâmetros do modelo ficam no Modelfile e o bot
+# ainda manda os dele (BOT_NUM_CTX, BOT_NUM_PREDICT...) em cada requisição.
+
+services:
+  ollama:
+    # Fixe a versão (nunca `latest`): atualizar sem querer já derrubou modelo.
+    image: ollama/ollama:0.40.21
+    container_name: exodo_ollama
+    restart: unless-stopped
+    environment:
+      # Modelo fica carregado na memória entre mensagens.
+      OLLAMA_KEEP_ALIVE: 24h
+      OLLAMA_HOST: 0.0.0.0:11434
+      # Uma requisição por vez: a VM tem 3 vCPU e o bot atende uma conversa.
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    volumes:
+      - ollama_models:/root/.ollama
+    networks:
+      - evolution-net
+    healthcheck:
+      # A imagem não traz curl; o próprio binário lista os modelos.
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+volumes:
+  ollama_models:
+
+networks:
+  evolution-net:
+    external: true
+    name: evolution-net

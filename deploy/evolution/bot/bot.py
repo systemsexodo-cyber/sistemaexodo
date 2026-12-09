@@ -12,6 +12,7 @@ Protecoes (o que evita constrangimento com cliente de verdade):
 - ignora mensagem sem texto (audio/imagem), reenvio de webhook e limite por hora;
 - agrupa mensagens seguidas do mesmo cliente (debounce).
 """
+import datetime
 import json
 import os
 import re
@@ -21,10 +22,11 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+import uuid
 from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://10.0.2.2:11434").rstrip("/")
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://ollama:11434").rstrip("/")
 MODEL = os.getenv("BOT_MODEL", "eobicho")
 EVOLUTION_URL = os.getenv("EVOLUTION_URL", "http://api:8080").rstrip("/")
 ## Instancia da Evolution que este bot atende. Sem valor, o bot nao sobe:
@@ -79,6 +81,21 @@ MAX_INPUT = int(os.getenv("BOT_MAX_INPUT", "1200"))
 # sem este corte o bot responde de novo conversa que ja tinha sido atendida.
 # 0 desliga o corte.
 MAX_IDADE_MIN = float(os.getenv("BOT_MAX_IDADE_MIN", "10"))
+
+# --- protecao contra loop bot <-> bot ---
+# Outro atendente automatico responde na mesma hora. Sem teto, cada resposta
+# gera outra e a conversa nao para: o bot respondia sem parar e o container
+# caia. Depois de N respostas ao MESMO contato em poucos segundos o bot para e
+# poe o contato em pausa. O mesmo texto repetido e o eco da propria resposta
+# tambem param a conversa.
+LOOP_MAX_RESPOSTAS = int(os.getenv("BOT_LOOP_MAX_RESPOSTAS", "3"))
+LOOP_JANELA_S = float(os.getenv("BOT_LOOP_JANELA_S", "120"))
+LOOP_MUTE_MIN = int(os.getenv("BOT_LOOP_MUTE_MIN", "120"))
+LOOP_REPETIDO_MAX = int(os.getenv("BOT_LOOP_REPETIDO_MAX", "3"))
+# Teto de envios por minuto no bot inteiro (qualquer contato).
+# Estourou = pausa geral por BOT_PAUSA_LOOP_MIN minutos.
+MAX_ENVIOS_MINUTO = int(os.getenv("BOT_MAX_ENVIOS_MINUTO", "12"))
+PAUSA_LOOP_MIN = int(os.getenv("BOT_PAUSA_LOOP_MIN", "10"))
 
 
 # Numeros que o bot NUNCA responde (lista separada por virgula, com DDD).
@@ -185,7 +202,15 @@ CATALOGO_DSN = os.getenv("BOT_CATALOGO_DSN", "").strip() or PEDIDOS_DSN
 CATALOGO_EMPRESA = os.getenv("BOT_EMPRESA_ID", "").strip()
 CATALOGO_TTL = int(os.getenv("BOT_CATALOGO_TTL", "300"))
 CATALOGO_MAX = int(os.getenv("BOT_CATALOGO_MAX", "10"))
+# "me mostra TODAS as opcoes" merece a lista inteira, nao os 10 primeiros.
+CATALOGO_MAX_TUDO = int(os.getenv("BOT_CATALOGO_MAX_TUDO", "60"))
 CATALOGO_MIN_ESTOQUE = float(os.getenv("BOT_CATALOGO_MIN_ESTOQUE", "1"))
+# Estoque do sistema: BOT_USAR_ESTOQUE=0 desliga TODA mencao a "em falta" (lista,
+# contexto do modelo) e a trava que impedia vender item zerado. Serve para loja que
+# nao controla estoque (ou nao quer que o bot fale de falta): o bot vende normal e
+# quem separa confere na prateleira. Padrao: 1 (usa o estoque).
+_estoque_env = os.getenv("BOT_USAR_ESTOQUE", "").strip().lower()
+USAR_ESTOQUE = _estoque_env not in ("0", "nao", "não", "false", "off", "no")
 # So mostra preco de item que existe no cadastro; o resto continua no fallback.
 CATALOGO_TEXTO = os.getenv(
     "BOT_CATALOGO_TEXTO",
@@ -228,8 +253,11 @@ PEDIDO_RE = re.compile(
 )
 # "quero fazer um pedido" nao e consulta de status: e intencao de compra.
 PEDIDO_FAZER_RE = re.compile(
-    r"(?i)((?:quero|queria|gostaria|preciso|vou)\s+(?:fazer|montar|encomendar|pedir)|"
-    r"fazer\s+um\s+pedido|quero\s+pedir|encomendar)"
+    r"(?i)((?:quero|queria|gostaria|preciso|vou|estou|estava)\b[^.!?]{0,25}"
+    r"\b(?:fazer|fazendo|montar|encomendar|pedir|comprar|comprando)|"
+    r"\b(?:fazer|fazendo)\s+(?:(?:o|um)\s+)?pedido\b|"
+    r"\bpedido\s+novo\b|\bnovo\s+pedido\b|"
+    r"\bquero\s+pedir\b|\bencomendar\b)"
 )
 # "quero confirmar/finalizar meu pedido": intencao de confirmacao, que depende do numero.
 PEDIDO_CONFIRMAR_RE = re.compile(
@@ -320,7 +348,25 @@ SAUDE_TEXT = os.getenv(
 NUTRICAO_RE = re.compile(
     r"(?i)(?=.*(?:ra[cç][aã]o|sach[eê]|petisco|aliment\w*|dieta|comida))"
     r"(?=.*(?:pode|podem|posso|quant\w*|todo?s?\s+os\s+dias|diariamente|faz\s+bem|"
-    r"[eé]\s+bom|recomend\w*|melhor))"
+    r"[eé]\s+bom))"
+)
+# "qual racao voces recomendam para filhote?" e pergunta de PRODUTO (o catalogo
+# responde), nao de dose. Antes o "recomend" caia em conselho e o bot se recusava
+# a mostrar as opcoes que ele mesmo tem.
+INDICA_PRODUTO_RE = re.compile(
+    r"(?i)\b(?:recomend\w*|indic\w*|sugere|sugerem|qual\s+(?:a\s+)?melhor|"
+    r"melhor\s+(?:ra[cç][aã]o|op[cç][aã]o))"
+)
+# Preco como criterio ("qual a mais barata").
+PRECO_RE = re.compile(r"(?i)mais\s+(?:barat\w*|em\s+conta|car[oa]s?)")
+# Promocao de verdade (desconto valido no cadastro), nao produto com "Promocao" no nome.
+PROMO_RE = re.compile(
+    r"(?i)\b(?:promo[cç][aã]o|promo[cç][oõ]es|promocional|descontos?|ofertas?)\b"
+)
+# Comparacao entre marcas/produtos: o modelo de 3B inventava vantagem de marca.
+COMPARA_RE = re.compile(
+    r"(?i)(diferen[cç]a\s+entre|qual\s+(?:a\s+)?melhor\s+entre|vale\s+mais\s+a\s+pena|"
+    r"qual\s+(?:eu\s+)?(?:escolho|compro|levo)|\bversus\b|\bvs\b)"
 )
 CONSELHO_TEXT = os.getenv(
     "BOT_CONSELHO_TEXT",
@@ -379,6 +425,13 @@ SEEN_FILE = os.getenv("BOT_SEEN_FILE", "/data/seen.json")
 _seen_save_at = 0.0
 replies = defaultdict(list)
 last_intro = {}
+# Loop bot<->bot: horarios das respostas recentes, ultimo texto recebido e
+# quantas vezes o mesmo texto se repetiu, por contato.
+_loop_lock = threading.Lock()
+_ultimas_respostas = defaultdict(lambda: deque(maxlen=20))
+_ultimo_texto_recebido = {}
+_texto_repetido = defaultdict(int)
+_envios_global = deque(maxlen=200)
 # Pausas por contato ficam em arquivo (volume) para sobreviver a restart do
 # container ou da VM. Sem isso o bot voltaria a responder quem um humano assumiu.
 STATE_FILE = os.getenv("BOT_STATE_FILE", "/data/state.json")
@@ -511,6 +564,57 @@ def within_rate(jid):
     stamps = [t for t in replies[jid] if now - t < 3600]
     replies[jid] = stamps
     return len(stamps) < MAX_REPLIES_HOUR
+
+
+def _texto_norm(texto):
+    return re.sub(r"\s+", " ", (texto or "")).strip().lower()
+
+
+def _loop_estourou(jid, text, agora=None):
+    """True quando a conversa parece loop com outro bot.
+
+    Tres sinais, todos do que um bot do outro lado faz:
+    - devolve exatamente o texto que este bot acabou de mandar (eco);
+    - manda o MESMO texto varias vezes seguidas;
+    - este bot ja respondeu ao contato N vezes em poucos segundos.
+    """
+    agora = agora or time.time()
+    norm = _texto_norm(text)
+    if not norm:
+        return False
+    nossa = _texto_norm(_ultima_resposta_texto(jid))
+    if nossa and norm == nossa:
+        return True
+    with _loop_lock:
+        anterior = _ultimo_texto_recebido.get(jid)
+        if anterior == norm:
+            _texto_repetido[jid] += 1
+        else:
+            _texto_repetido[jid] = 1
+        _ultimo_texto_recebido[jid] = norm
+        if _texto_repetido[jid] >= LOOP_REPETIDO_MAX:
+            return True
+        marcas = [t for t in _ultimas_respostas[jid] if agora - t < LOOP_JANELA_S]
+        _ultimas_respostas[jid] = deque(marcas, maxlen=20)
+        return len(marcas) >= LOOP_MAX_RESPOSTAS
+
+
+def _reservar_envio_global(agora=None):
+    """Teto de envios por minuto no bot inteiro.
+
+    False = estourou. Fecha o caso de varios contatos em loop ao mesmo tempo:
+    nenhum deles sozinho passa o limite, mas juntos derrubam o container.
+    """
+    if MAX_ENVIOS_MINUTO <= 0:
+        return True
+    agora = agora or time.time()
+    with _loop_lock:
+        while _envios_global and agora - _envios_global[0] > 60:
+            _envios_global.popleft()
+        if len(_envios_global) >= MAX_ENVIOS_MINUTO:
+            return False
+        _envios_global.append(agora)
+        return True
 
 
 def in_active_hours():
@@ -1144,15 +1248,22 @@ PALAVRAS_VAZIAS = {
     "tinha", "vai", "vou", "pode", "posso", "preciso", "precisa", "muito", "mais",
     "menos", "sobre", "onde", "quando", "como", "porque", "recomenda", "recomendam",
     "indicam", "indica", "sugere", "sugerem", "melhor", "boa", "bom", "aqui",
+    # Intencao de preco/promocao: nao e nome de produto (sem isso "barata" virava
+    # termo de busca e derrubava o casamento com o catalogo).
+    "promocao", "promocoes", "promocional", "desconto", "descontos", "oferta",
+    "ofertas", "barato", "barata", "baratos", "baratas", "caro", "cara",
+    "caros", "caras", "conta",
 }
 # Variacoes irregulares (o casamento por comeco de palavra ja resolve plural).
 SINONIMOS = {
-    "cao": ("caes", "cachorro", "cachorros"),
-    "caes": ("cao", "cachorro", "cachorros"),
-    "cachorro": ("cao", "caes", "cachorros"),
-    "cachorros": ("cao", "caes", "cachorro"),
-    "gato": ("gatos", "felino"),
-    "gatos": ("gato", "felinos"),
+    # "Special Dog" / "Special Cat": a marca usa o ingles e sem isso o produto so
+    # casava pela categoria, entrando na frente dos de verdade numa lista por preco.
+    "cao": ("caes", "cachorro", "cachorros", "dog", "dogs"),
+    "caes": ("cao", "cachorro", "cachorros", "dog", "dogs"),
+    "cachorro": ("cao", "caes", "cachorros", "dog", "dogs"),
+    "cachorros": ("cao", "caes", "cachorro", "dog", "dogs"),
+    "gato": ("gatos", "felino", "cat", "cats"),
+    "gatos": ("gato", "felinos", "cat", "cats"),
     "peixe": ("aquario", "aquarismo"),
     "passaro": ("ave", "aves"),
     "roedor": ("hamster", "coelho", "porquinho"),
@@ -1189,8 +1300,8 @@ def _catalogo_carregar(forcar=False):
             return []
         partes = _dsn_partes(CATALOGO_DSN)
         sql = (
-            "SELECT nome, grupo, subgrupo, preco, preco_promocional, tem_promocao, estoque, "
-            "promocao_inicio, promocao_fim "
+            "SELECT id, nome, grupo, subgrupo, preco, preco_promocional, tem_promocao, "
+            "estoque, promocao_inicio, promocao_fim, unidade_venda "
             "FROM produtos WHERE ativo IS NOT FALSE AND coalesce(nome, '') <> ''"
         )
         params = {}
@@ -1258,6 +1369,8 @@ def _catalogo_carregar(forcar=False):
             )
             itens.append(
                 {
+                    "id": str(dado.get("id") or "").strip(),
+                    "unidade_venda": str(dado.get("unidade_venda") or "").strip(),
                     "nome": nome,
                     "grupo": grupo,
                     "subgrupo": subgrupo,
@@ -1268,6 +1381,7 @@ def _catalogo_carregar(forcar=False):
                     "animais": _animais(palavras),
                     "especies_grupo": _animais(palavras_grupo),
                     "especie_principal": _especie_principal(nome),
+                    "pesos": _pesos_texto(nome),
                     "grupo_norm": grupo_norm,
                 }
             )
@@ -1316,17 +1430,57 @@ def _catalogo_grupos_termos(texto):
     ]
     grupos = []
     for t in tokens:
+        # "20 kg" nao e palavra de busca: quem compara tamanho e _pesos_texto.
+        if _termo_e_peso(t):
+            continue
         grupo = list(dict.fromkeys([t, *SINONIMOS.get(t, ())]))
         if grupo not in grupos:
             grupos.append(grupo)
     return grupos
 
 
+# --- tamanho/peso do produto -------------------------------------------------
+# "racao special dog de 20 kilos" e "special dog 20kg" sao a MESMA pergunta. O
+# token "20" sozinho era descartado (menos de 3 letras) e "kilos" nunca casa com
+# "20Kg" do nome: a busca devolvia a marca inteira — com sache de 100 g no meio —
+# e o cliente nao achava o saco de 20 kg. Aqui todo peso vira gramas e o filtro
+# passa a ser numerico.
+PESO_RE = re.compile(
+    r"(?i)(?<![\d,.])(\d{1,3}(?:[.,]\d{1,2})?)\s*"
+    r"(kg|kilos?|quilos?|quilogramas?|gramas?|g)\b"
+)
+TERMOS_PESO = {
+    "kg", "kilo", "kilos", "quilo", "quilos", "quilograma", "quilogramas",
+    "g", "grama", "gramas",
+}
+PESO_TOKEN_RE = re.compile(
+    r"^\d{1,3}(?:[.,]\d{1,2})?(?:kg|kilos?|quilos?|quilogramas?|gramas?|g)$"
+)
+
+
+def _pesos_texto(texto):
+    """Pesos citados no texto, normalizados em gramas (20 kg -> {20000})."""
+    pesos = set()
+    for bruto, unidade in PESO_RE.findall(_norm(texto)):
+        try:
+            valor = float(bruto.replace(",", "."))
+        except ValueError:
+            continue
+        if 0 < valor <= 200:
+            pesos.add(int(round(valor * (1000 if unidade.startswith("k") else 1))))
+    return pesos
+
+
+def _termo_e_peso(token):
+    """Palavra que so diz o tamanho ("kg", "20kg", "kilos"): nao e nome de produto."""
+    return token in TERMOS_PESO or bool(PESO_TOKEN_RE.match(token))
+
+
 # Especie citada na mensagem x produto: evita devolver racao de peixe para quem
 # pediu racao de cachorro (o casamento so por palavra fazia exatamente isso).
 ANIMAIS = {
     "cao": ("cao", "caes", "cachorro", "cachorros", "cadelinha", "dog", "dogs", "canina", "canino"),
-    "gato": ("gato", "gatos", "felino", "felinos"),
+    "gato": ("gato", "gatos", "felino", "felinos", "cat", "cats"),
     "peixe": ("peixe", "peixes", "aquario", "aquarismo", "betta", "goldfish", "tartaruga"),
     "ave": ("ave", "aves", "passaro", "passaros", "calopsita", "periquito", "papagaio"),
     "roedor": ("roedor", "roedores", "hamster", "coelho", "coelhos", "porquinho", "gerbil"),
@@ -1362,7 +1516,7 @@ def _especie_principal(nome):
     return melhor
 
 
-def _catalogo_buscar(texto, limite=None, sem_animais=False):
+def _catalogo_buscar(texto, limite=None, sem_animais=False, pesos=None, ordem_preco=None):
     """Produtos cujo NOME casa com a mensagem, do mais relevante ao menos.
 
     sem_animais=True serve para problema ("meu gato esta com pulga"): a especie e
@@ -1383,8 +1537,13 @@ def _catalogo_buscar(texto, limite=None, sem_animais=False):
     if not grupos:
         return []
     quer_animal = _animais({t for g in grupos for t in g})
+    # Tamanho pedido ("20 kg") so casa com item do mesmo peso: sache de 100 g nao
+    # pode aparecer para quem pediu 20 kg, e vice-versa.
+    pesos = _pesos_texto(texto) if pesos is None else pesos
     achados = []
     for it in itens:
+        if pesos and not (pesos & it.get("pesos", set())):
+            continue
         # Espécie diferente da pedida fica fora (produto sem espécie entra normal).
         if quer_animal and it["animais"] and not (quer_animal & it["animais"]):
             continue
@@ -1455,6 +1614,21 @@ def _catalogo_buscar(texto, limite=None, sem_animais=False):
         achados = [x for x in todos if x[0] == melhor_acertos]
     else:
         achados = list(todos)
+    if ordem_preco:
+        # Lista por preco nao pode comecar pelo que casou so pela CATEGORIA
+        # ("Cartazete Promocao ... R$ 0,02" virava a racao mais barata). Se o nome
+        # do produto cita o termo pedido, so esses entram.
+        diretos = [x for x in achados if x[1] >= 2]
+        if len(diretos) >= 3:
+            achados = diretos
+        # "qual a mais barata": o preco manda, nao a posicao da palavra no nome.
+        achados.sort(
+            key=lambda x: (
+                x[3]["preco"] <= 0,
+                x[3]["preco"] if ordem_preco == "asc" else -x[3]["preco"],
+                x[3]["nome"],
+            )
+        )
     vistos = set()
     resultado = []
     for _a, _p, _c, it in achados:
@@ -1501,8 +1675,11 @@ def _catalogo_categoria(texto, limite=None):
     alvo = [t for t in _catalogo_termos(texto) if t not in TERMOS_ANIMAIS and len(t) >= 4]
     if not alvo:
         return []
+    pesos = _pesos_texto(texto)
     achados = []
     for it in itens:
+        if pesos and not (pesos & it.get("pesos", set())):
+            continue
         if any(t in it["grupo_norm"] for t in alvo):
             achados.append(it)
     achados.sort(key=lambda it: (-it["estoque"], it["nome"]))
@@ -1533,11 +1710,23 @@ def _formata_catalogo(itens, texto_busca="", sem_animais=False):
         linha = "• " + it["nome"]
         if preco:
             linha += " — " + preco
-        if it["estoque"] <= 0:
+        if USAR_ESTOQUE and it["estoque"] <= 0:
             linha += " (em falta)"
         linhas.append(linha)
     texto = "Temos:\n" + "\n".join(linhas)
-    sem_estoque = [it["nome"] for it in itens if it["estoque"] <= 0]
+    sem_estoque = [it["nome"] for it in itens if USAR_ESTOQUE and it["estoque"] <= 0]
+    # A dica tem que pedir o que FALTA: quem ja disse a marca ("racao special dog")
+    # nao precisa ouvir "me diz a marca".
+    termos_produto = [
+        t
+        for t in _catalogo_termos(texto_busca or "")
+        if t not in TERMOS_ANIMAIS and len(t) >= 4
+    ]
+    dica = (
+        "me diz o tamanho (kg) que eu filtro"
+        if len(termos_produto) >= 2
+        else "me diz a marca ou o tamanho que eu filtro"
+    )
     # Mostrar 10 e calar que existem outros faz o cliente achar que a loja so tem
     # aquilo. Diz quantos ficaram de fora.
     restantes = 0
@@ -1547,10 +1736,7 @@ def _formata_catalogo(itens, texto_busca="", sem_animais=False):
     if len(sem_estoque) == len(itens):
         texto += "\n\nNo momento está em falta, mas posso confirmar com a equipe."
     elif restantes:
-        texto += (
-            f"\n\nTem mais {restantes} opções parecidas: "
-            "me diz a marca ou o tamanho que eu filtro."
-        )
+        texto += f"\n\nTem mais {restantes} opções parecidas: {dica}."
     else:
         # Item em falta ja aparece marcado na propria linha: nao repete o nome.
         texto += "\n\nQuer algum desses?"
@@ -1566,13 +1752,32 @@ NOMES_ANIMAIS = {
 }
 
 
+def _catalogo_promocoes(texto, limite=None):
+    """Produtos com promocao VALIDA agora (promo < preco), do maior desconto ao menor.
+
+    "tem promocao hoje?" listava o que tem a palavra "Promocao" no NOME
+    (cartazete, brinquedo) em vez do que esta com desconto de verdade.
+    """
+    limite = limite or _limite_catalogo(texto)
+    grupos = _catalogo_grupos_termos(texto)
+    base = (
+        _catalogo_buscar(texto, limite=500)
+        if grupos
+        else _catalogo_carregar()
+    )
+    promo = [it for it in base if it["promo"] and 0 < it["promo"] < it["preco"]]
+    promo.sort(key=lambda it: (it["promo"] / it["preco"], -it["estoque"], it["nome"]))
+    return promo[:limite]
+
+
 def _pergunta_pet(texto, itens, cfg):
     """Texto de "para qual pet?" quando o preco depende da especie.
 
     "quanto custa a racao?" sem dizer o pet devolvia o preco da racao de peixe
     primeiro — preco real, produto errado. Nesse caso o bot pergunta antes.
     """
-    if not MONEY_RE.search(texto):
+    # "qual a racao mais barata?" tambem depende da especie (peixe, ave, cao...).
+    if not (MONEY_RE.search(texto) or PRECO_RE.search(texto)):
         return ""
     if _animais(set(_catalogo_termos(texto))):
         return ""
@@ -1640,6 +1845,1042 @@ def _catalogo_quer_item(texto):
             texto or "",
         )
     )
+
+
+def _catalogo_quer_lista(texto):
+    """Pedido de lista ("quais special dog de 100g") mesmo sem dizer o produto.
+
+    So vale junto com um tamanho: "meu cachorro tem 10 kg" e peso do pet, nao
+    procura de produto.
+    """
+    return bool(
+        re.search(
+            r"(?i)\b(quais|op[cç][oõ]es|lista|mostra|mostrar|quero ver)\b", texto or ""
+        )
+    )
+
+
+def _limite_catalogo(texto):
+    """Cliente que pede "todas as opcoes" recebe a lista inteira, nao 10 itens."""
+    if re.search(
+        r"(?i)\b(todas?|todos?|complet[ao]s?|lista inteira)\b", texto or ""
+    ):
+        return CATALOGO_MAX_TUDO
+    return CATALOGO_MAX
+
+
+# Ultima busca de catalogo por conversa: o cliente diz a marca e, na mensagem
+# seguinte, so o tamanho ("e de 20 kilos?"). Sem essa memoria a segunda
+# mensagem perde a marca e o bot cai em "vou confirmar com a equipe".
+_ultima_busca = {}
+_ultima_busca_lock = threading.Lock()
+CONTEXTO_BUSCA_SEG = int(os.getenv("BOT_CONTEXTO_SEG", "600"))
+
+
+def _catalogo_com_contexto(jid, texto):
+    """Completa um pedido que so traz o tamanho com a busca anterior da conversa."""
+    with _ultima_busca_lock:
+        anterior = _ultima_busca.get(jid or "")
+    if not anterior or time.time() - anterior["at"] > CONTEXTO_BUSCA_SEG:
+        return texto
+    restante = [
+        t
+        for t in re.split(r"[^0-9a-z]+", _norm(texto))
+        if t and len(t) >= 3 and t not in PALAVRAS_VAZIAS and not _termo_e_peso(t)
+    ]
+    if restante or not _pesos_texto(texto):
+        return texto
+    # O tamanho velho sai: "e de 15 kg" depois de "20 kg" tem que trocar o peso,
+    # nao listar 15 e 20 juntos.
+    base = PESO_RE.sub(" ", anterior["texto"])
+    base = re.sub(
+        r"(?i)\b(kg|kilos?|quilos?|quilogramas?|gramas?)\b", " ", base
+    )
+    return (re.sub(r"\s+", " ", base).strip() + " " + texto).strip()
+
+
+def _lembrar_busca(jid, texto):
+    with _ultima_busca_lock:
+        _ultima_busca[jid or ""] = {"texto": texto, "at": time.time()}
+
+
+# ---------------------------------------------------------------------------
+# Venda do inicio ao fim
+# ---------------------------------------------------------------------------
+# O bot ja respondia preco e disponibilidade, mas nao tinha compra: o cliente
+# via "Quer algum desses?", respondia "sim" e caia no texto de fora do tema —
+# a venda morria ali. Este bloco lembra o que foi oferecido e conduz o pedido:
+# quantidade -> retirada/entrega -> pagamento -> resumo com total e Pix.
+VENDA_TTL = int(os.getenv("BOT_VENDA_TTL", "1800"))
+CHAVE_PIX = os.getenv("BOT_CHAVE_PIX", "").strip()
+
+# Confirmacao curta e sozinha na mensagem ("sim", "quero", "pode ser").
+# Aceita as formas que o cliente realmente escreve: "desejo sim", "sim quero",
+# "quero comprar", "eu desejo", "sim por favor" — antes so "sim" no comeco
+# entrava, e "desejo sim" caia no texto de fora do tema.
+SIM_RE = re.compile(
+    r"(?i)^\s*(?:s[ai]*m+|s|claro|quero|desejo|gostaria|eu\s+(?:quero|desejo)|vou\s+querer|"
+    r"compro|pode(?:\s+ser)?|manda|bora|isso|ess[ae]|est[ae]|aquele|aquela|aham|positivo|"
+    r"confirmo|confirmado|fechado|beleza|blz|ok|okay|t[aá]\s+bom)"
+    r"(?:[\s,]+(?:sim|mesmo|mesma|ess[ae]|est[ae]|aquele|aquela|exato|certinho|quero|"
+    r"querer|vou|vamos|levar|pegar|ficar|comprar|adquirir|mandar|manda|enviar|"
+    r"por\s+favor|pf|ele|ela|isso|a[ií]|tamb[eé]m|tb|ok|obrigad[oa]))*[.!]*\s*$"
+)
+NAO_RE = re.compile(
+    r"(?i)(\bn[aã]o\b|deixa\s+pra\s+depois|desist|cancel|n[aã]o\s+quero|"
+    r"outra\s+hora|agora\s+n[aã]o)"
+)
+QTD_RE = re.compile(
+    r"(?i)^\s*(\d{1,5}(?:[.,]\d{1,3})?)\s*"
+    r"(kg|kilos?|quilos?|quilogramas?|gramas?|g|unidades?|un|caixas?|pacotes?|"
+    r"sacos?|litros?|l)?\b"
+)
+# Duvida sobre um pedido QUE JA EXISTE (status, rastreio, numero): nao pode ser
+# sequestrada pelo pedido em andamento — a consulta continua valendo.
+PEDIDO_ACOMPANHAR_RE = re.compile(
+    r"(?i)(\bstatus\b|\bmeus?\s+pedidos?|\bpedido\s+(?:n[uú]mero|n[ºo]\b)|"
+    r"rastre\w*|\bonde\s+(?:est[aá]|anda)\b|\bj[aá]\s+(?:chegou|saiu)\b|"
+    r"previs[aã]o|em\s+andamento|foi\s+entregue|est[aá]\s+pago|\bped[-\s]?\d{2,6}\b)"
+)
+RETIRADA_RE = re.compile(
+    r"(?i)(retir\w*|vou\s+buscar|buscar\s+na\s+loja|pegar\s+na\s+loja|na\s+loja|"
+    r"passo\s+a[ií]|presencial)"
+)
+ENTREGA_RE = re.compile(
+    r"(?i)(entreg\w*|receber\s+em\s+casa|na\s+minha\s+casa|domic[ií]lio|motoboy|frete)"
+)
+# "quero essa racao" depois da lista: intencao de compra que nomeia o item com
+# pronome ("essa/esse"). Nao e confirmacao curta do SIM_RE nem busca nova.
+QUERO_ITEM_RE = re.compile(
+    r"(?i)^\s*(?:eu\s+)?(?:quero|queria|gostaria|vou\s+querer|vou\s+levar|vou\s+pegar|"
+    r"vou\s+ficar\s+com|quero\s+levar|pode\s+separar|separ[ae]\w*|manda|me\s+manda|"
+    r"me\s+v[êe])\b"
+)
+# Palavras que nao sao nome de produto na hora de escolher o item da compra.
+VAZIAS_VENDA = {
+    "sim", "claro", "quero", "desejo", "vou", "querer", "compro", "pode", "ser", "mandar",
+    "manda", "bora", "isso", "mesmo", "aham", "positivo", "confirmo", "confirmado",
+    "fechado", "beleza", "blz", "ok", "okay", "tambem", "tb", "entao", "por", "favor",
+    # "sim esse mesmo vou querer": estas palavras confirmam o item, nao o nomeiam.
+    "esse", "essa", "este", "esta", "aquele", "aquela", "exato", "certinho",
+    "vamos", "pegar", "ficar", "ele", "ela",
+}
+
+_ofertas = {}
+_ofertas_lock = threading.Lock()
+_vendas = {}
+_vendas_lock = threading.Lock()
+# Ultima resposta enviada ao cliente. Serve para o "sim"/"desejo adquirir" achar
+# o item quando quem ofereceu foi o modelo ("O Special Dog Kg esta disponivel..."),
+# que nao passa pela lista do catalogo e por isso nao ficava em _ofertas.
+_ultima_resposta = {}
+_ultima_resposta_lock = threading.Lock()
+
+
+def _venda_cfg(cfg):
+    venda = cfg.get("venda") if isinstance(cfg, dict) else None
+    return venda if isinstance(venda, dict) else {}
+
+
+def _venda_texto(cfg, chave, padrao):
+    texto = str(_venda_cfg(cfg).get(chave) or "").strip()
+    return texto or padrao
+
+
+def _venda_pix(cfg):
+    return str(_venda_cfg(cfg).get("chave_pix") or "").strip() or CHAVE_PIX
+
+
+def _venda_preco(item):
+    """Preco que o cliente ouve: promocao valida manda, senao o da tabela."""
+    try:
+        preco = float(item.get("preco") or 0)
+        promo = float(item.get("promo") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return promo if 0 < promo < preco else preco
+
+
+def _venda_por_peso(nome):
+    """Produto vendido a granel: o preco do cadastro e por quilo."""
+    return bool(
+        re.search(r"(?i)\b(kg|kilos?|quilos?|quilogramas?)\b", nome or "")
+    )
+
+
+def _venda_item_por_peso(item):
+    """Unidade de venda do cadastro manda; sem ela, o nome (\"... Kg\") decide."""
+    unidade = str(item.get("unidade_venda") or "").strip().lower()
+    if unidade:
+        return unidade in ("kg", "kilo", "quilo", "quilograma")
+    return _venda_por_peso(item.get("nome"))
+
+
+def _oferta_lembrar(jid, itens):
+    """Guarda o que acabou de ser oferecido: o "sim" do cliente aponta para isso."""
+    lista = [it for it in (itens or []) if it.get("nome")]
+    if not lista:
+        return
+    with _ofertas_lock:
+        _ofertas[jid or ""] = {"itens": lista, "at": time.time()}
+
+
+def _oferta_itens(jid):
+    with _ofertas_lock:
+        oferta = _ofertas.get(jid or "")
+    if not oferta or time.time() - oferta["at"] > VENDA_TTL:
+        return []
+    return oferta["itens"]
+
+
+def _oferta_destacar(jid, texto):
+    """Marca o item que a ULTIMA resposta citou: o "sim" seguinte e sobre ele.
+
+    Sem isso, cliente que ouve "O Special Dog Kg estah por R$ 8,90, deseja
+    adquirir?" e responde "sim" ainda cairia no texto de fora do tema, porque a
+    lista oferecida tinha varios itens.
+    """
+    itens = _oferta_itens(jid)
+    if not itens:
+        return
+    norma = _norm(texto)
+    achados = [it for it in itens if _norm(it["nome"]) in norma]
+    if len(achados) != 1:
+        return
+    with _ofertas_lock:
+        oferta = _ofertas.get(jid or "")
+        if oferta:
+            oferta["destaque"] = achados[0]
+            oferta["at"] = time.time()
+
+
+def _venda_escolher(jid, texto):
+    """Item da compra: o que o cliente nomeou agora ou o unico que foi oferecido."""
+    itens = _oferta_itens(jid)
+    if not itens:
+        return None
+    termos = {
+        t
+        for t in re.split(r"[^0-9a-z]+", _norm(texto))
+        if len(t) >= 3 and t not in PALAVRAS_VAZIAS and t not in VAZIAS_VENDA
+    }
+    if termos:
+        casados = [
+            it for it in itens if termos & set(it.get("palavras") or set())
+        ]
+        if len(casados) == 1:
+            return casados[0]
+        if casados:
+            # Mais de um produto com a palavra (dois sabores, dois tamanhos):
+            # quem escolhe e o cliente, nao o bot.
+            return None
+    with _ofertas_lock:
+        oferta = _ofertas.get(jid or "") or {}
+    if oferta.get("destaque"):
+        return oferta["destaque"]
+    return itens[0] if len(itens) == 1 else None
+
+
+# Peso/embalagem nao distingue o produto: "magnus todo dia carne" e o item
+# "Magnus Todo Dia Carne kg" (vendido a granel).
+UNIDADES_VENDA = {
+    "kg", "kilo", "kilos", "quilo", "quilos", "quilograma", "quilogramas",
+    "g", "gr", "grama", "gramas", "ml", "l", "lt", "litro", "litros",
+    "un", "unid", "unidade", "unidades", "cx", "caixa", "caixas", "pct",
+    "pacote", "pacotes", "saco", "sacos", "kit",
+}
+
+
+def _venda_tokens(texto):
+    """Palavras normalizadas da mensagem/nome, sem descartar numero curto ("15")."""
+    return {t for t in re.split(r"[^0-9a-z]+", _norm(texto or "")) if t}
+
+
+def _venda_termos(texto):
+    """Palavras uteis da mensagem (sem verbos de compra nem preposicoes)."""
+    return {
+        t
+        for t in _venda_tokens(texto)
+        if (len(t) >= 3 or t.isdigit())
+        and t not in PALAVRAS_VAZIAS
+        and t not in VAZIAS_VENDA
+        and t not in TERMOS_ANIMAIS
+    }
+
+
+def _venda_nome_na_lista(jid, texto):
+    """Casa a mensagem com o que o bot acabou de oferecer -> (item, parecidos).
+
+    Depois de "tem magnus" (lista de 10 itens), o cliente responde "magnus todo
+    dia carne": mensagem sem verbo, sem preco e sem "sim" caia no texto de fora
+    do tema ("Por aqui eu ajudo com produtos e servicos...") e a venda morria.
+    `item` so vem quando a mensagem cobre o nome inteiro do produto (e um so);
+    senao `parecidos` traz os candidatos para o bot perguntar qual.
+    """
+    itens = _oferta_itens(jid)
+    if not itens:
+        return None, []
+    termos = _venda_termos(texto)
+    if not termos:
+        return None, []
+    achados = []
+    for it in itens:
+        nome_tokens = _venda_tokens(it.get("nome") or "")
+        if not termos <= nome_tokens:
+            continue
+        # Sobra do nome que o cliente nao disse (sabor, porte, tamanho). Sigla
+        # curta ("AD", "UN") e especie ("Cat") nao distinguem o produto.
+        extras = {
+            t
+            for t in nome_tokens
+            if (len(t) >= 3 or t.isdigit())
+            and t not in termos
+            and t not in PALAVRAS_VAZIAS
+            and t not in UNIDADES_VENDA
+            and t not in TERMOS_ANIMAIS
+        }
+        achados.append(
+            (
+                len(extras),
+                -float(it.get("estoque") or 0),
+                len(it.get("nome") or ""),
+                it,
+            )
+        )
+    if not achados:
+        return None, []
+    achados.sort(key=lambda a: (a[0], a[1], a[2]))
+    exatos = [a[3] for a in achados if a[0] == 0]
+    if len(exatos) == 1:
+        return exatos[0], []
+    return None, [a[3] for a in achados]
+
+
+def _lembrar_resposta(jid, texto):
+    with _ultima_resposta_lock:
+        _ultima_resposta[jid or ""] = {"texto": texto or "", "at": time.time()}
+
+
+def _ultima_resposta_texto(jid):
+    with _ultima_resposta_lock:
+        dado = _ultima_resposta.get(jid or "")
+    if not dado or time.time() - dado["at"] > VENDA_TTL:
+        return ""
+    return dado["texto"]
+
+
+def _venda_item_da_resposta(jid):
+    """Item que a ULTIMA resposta do bot ofereceu.
+
+    Quando quem oferece e o modelo, a oferta nao passa por _oferta_lembrar e o
+    "sim"/"desejo adquirir" seguinte nao tinha item: caia no texto de fora do tema
+    e a venda morria na confirmacao. Aqui o nome do produto citado na propria
+    resposta e procurado no catalogo.
+    """
+    texto = _ultima_resposta_texto(jid)
+    if not texto:
+        return None
+    norma = " " + _norm(texto) + " "
+    achados = []
+    for it in _catalogo_buscar(texto, limite=500):
+        nome = _norm(it.get("nome") or "").strip()
+        if nome and nome in norma:
+            achados.append(it)
+    if not achados:
+        return None
+    # Nome mais longo e o mais especifico; empate, o que tem estoque.
+    achados.sort(key=lambda it: (-len(it["nome"]), -float(it.get("estoque") or 0)))
+    return achados[0]
+
+
+def _venda_abrir(jid, item, cfg, nome=""):
+    """Abre a compra do item (a primeira pergunta e a quantidade).
+
+    Devolve None quando o item nao pode ser vendido (sem estoque e a loja usa
+    estoque). Usado pelo "sim" da oferta e pelo "quero fazer um pedido".
+    """
+    if USAR_ESTOQUE and float(item.get("estoque") or 0) <= 0:
+        return None
+    por_peso = _venda_item_por_peso(item)
+    _venda_guardar(
+        jid,
+        {
+            "at": time.time(),
+            "etapa": "quantidade",
+            "item": item,
+            "por_peso": por_peso,
+            "quantidade": 0.0,
+            "total": 0.0,
+            "retirada": False,
+            "endereco": "",
+            "pagamento": "",
+            "nome_cliente": (nome or "").strip(),
+            "telefone": _so_digitos(str(jid or "").split("@")[0]),
+        },
+    )
+    unidade_texto = "quilos" if por_peso else "unidades"
+    return _fill(
+        _venda_texto(
+            cfg,
+            "quantidade",
+            "Ótimo! Quanto você quer de {produto}? Pode mandar em {unidade}.",
+        )
+        .replace("{unidade}", unidade_texto)
+        .replace("{produto}", item["nome"])
+    )
+
+
+def _venda_sessao(jid):
+    with _vendas_lock:
+        sessao = _vendas.get(jid or "")
+        if sessao and time.time() - sessao["at"] > VENDA_TTL:
+            _vendas.pop(jid or "", None)
+            return None
+        return sessao
+
+
+def _venda_guardar(jid, sessao):
+    sessao["at"] = time.time()
+    with _vendas_lock:
+        _vendas[jid or ""] = sessao
+
+
+def _venda_encerrar(jid):
+    with _vendas_lock:
+        _vendas.pop(jid or "", None)
+    with _ofertas_lock:
+        _ofertas.pop(jid or "", None)
+
+
+def _venda_numero(texto):
+    """Quantidade digitada: "2", "2 kg", "500 g", "meio quilo". -> (valor, unidade)"""
+    texto = (texto or "").strip()
+    if re.search(r"(?i)\bmei[oa]\b", texto):
+        return 0.5, "kg"
+    if re.search(r"(?i)^\s*(?:um|uma)\s*$", texto):
+        return 1.0, ""
+    achado = QTD_RE.match(texto)
+    if not achado:
+        return None, ""
+    try:
+        valor = float(achado.group(1).replace(",", "."))
+    except ValueError:
+        return None, ""
+    return valor, (achado.group(2) or "").lower()
+
+
+def _venda_quantidade(valor, unidade, por_peso):
+    """Normaliza a quantidade: peso vira quilo, o resto vira unidade inteira."""
+    if por_peso:
+        if unidade.startswith("g"):  # gramas: 500 g = 0,5 kg
+            return valor / 1000.0
+        return valor  # kg, quilo... e numero solto ("2") = 2 kg
+    if valor != int(valor):
+        return None
+    return float(int(valor))
+
+
+def _venda_pagamento(texto, cfg):
+    """Forma de pagamento citada, no vocabulario do negocio.json.
+
+    So aceita quando TODAS as palavras que distinguem a forma aparecem: "cartao"
+    sozinho nao e credito nem debito (antes "cartao de credito" caia em debito).
+    """
+    formas = [str(f).strip() for f in (cfg.get("formas_pagamento") or []) if str(f).strip()]
+    norma = " " + _norm(texto) + " "
+    for forma in formas:
+        chave = _norm(forma)
+        if not chave:
+            continue
+        if chave in norma:
+            return forma
+        partes = [p for p in re.split(r"[^0-9a-z]+", chave) if len(p) >= 4]
+        if partes and all(p in norma for p in partes):
+            return forma
+    if "pix" in norma:
+        return "Pix"
+    if re.search(r"(?i)\b(dinheiro|esp[eé]cie|nota)\b", texto or ""):
+        return "dinheiro"
+    return ""
+
+
+def _venda_resumo(sessao, cfg, numero=""):
+    """Resumo do pedido: numero, item, quantidade, total, entrega e pagamento."""
+    item = sessao["item"]
+    por_peso = sessao["por_peso"]
+    qtd = sessao["quantidade"]
+    if por_peso:
+        qtd_texto = (
+            f"{qtd:.3f}".rstrip("0").rstrip(".").replace(".", ",") + " kg"
+        )
+    else:
+        qtd_texto = f"{int(qtd)} " + ("unidade" if int(qtd) == 1 else "unidades")
+    total = _brl(sessao["total"]) or ""
+    if sessao.get("retirada"):
+        entrega = "Retirada na loja"
+    else:
+        entrega = "Entrega: " + (sessao.get("endereco") or "endereço a confirmar")
+    pagamento = sessao.get("pagamento") or "a combinar"
+    pix = ""
+    if _norm(pagamento).startswith("pix"):
+        chave = _venda_pix(cfg)
+        pix = (
+            f"Pix: {chave}"
+            if chave
+            else "A equipe te manda a chave Pix por aqui."
+        )
+    nome_cli = (sessao.get("nome_cliente") or "").strip()
+    telefone = (sessao.get("telefone") or "").strip()
+    linhas = [
+        f"• Pedido {numero}" if numero else "",
+        f"• Cliente: {nome_cli}" if nome_cli else "",
+        f"• Telefone: {telefone}" if telefone else "",
+        f"• {item['nome']}",
+        f"• {qtd_texto}",
+        f"• Total: {total}" if total else "",
+        f"• {entrega}",
+        f"• Pagamento: {pagamento}",
+        f"• {pix}" if pix else "",
+    ]
+    corpo = "\n".join(linha for linha in linhas if linha)
+    rodape = _venda_texto(
+        cfg,
+        "resumo",
+        "Já anotei seu pedido e passei para a equipe confirmar e separar. "
+        "Qualquer coisa é só chamar por aqui.",
+    )
+    return corpo + "\n\n" + rodape
+
+
+def _venda_continuar(jid, text, cfg, nome=""):
+    """Conduz a compra em andamento. Devolve (resposta, origem, detalhe) ou None.
+
+    Etapas: quantidade -> retirada/entrega (-> endereco) -> pagamento -> resumo.
+    Sem sessao, um "sim" depois da oferta ABRE a compra: e exatamente o ponto em
+    que o bot se perdia.
+    """
+    texto = (text or "").strip()
+    sessao = _venda_sessao(jid)
+
+    # Pergunta sobre pedido que ja existe ("qual o status do meu pedido?",
+    # "meu pedido PED-1177") segue para a consulta de pedidos: sem esta saida o
+    # bot respondia "quanto voce quer?" para quem so queria saber do pedido.
+    # A sessao continua guardada para o cliente retomar de onde parou.
+    if PEDIDO_ACOMPANHAR_RE.search(texto):
+        if sessao:
+            _venda_guardar(jid, sessao)
+        return None
+
+    if sessao:
+        if NAO_RE.search(texto) and _venda_numero(texto)[0] is None:
+            _venda_encerrar(jid)
+            return (
+                _fill(
+                    _venda_texto(
+                        cfg,
+                        "cancelado",
+                        "Sem problema! Se precisar de outra coisa é só chamar por aqui.",
+                    )
+                ),
+                "venda",
+                "pedido cancelado pelo cliente",
+            )
+        item = sessao["item"]
+        por_peso = sessao["por_peso"]
+        etapa = sessao["etapa"]
+
+        if etapa == "quantidade":
+            valor, unidade = _venda_numero(texto)
+            quantidade = (
+                _venda_quantidade(valor, unidade, por_peso) if valor else None
+            )
+            if not quantidade or quantidade <= 0:
+                unidade_texto = "quilos" if por_peso else "unidades"
+                return (
+                    _fill(
+                        _venda_texto(
+                            cfg,
+                            "quantidade_ajuda",
+                            "Me diz só a quantidade de {produto}, em {unidade}.",
+                        )
+                        .replace("{unidade}", unidade_texto)
+                        .replace("{produto}", item["nome"])
+                    ),
+                    "venda",
+                    "quantidade invalida",
+                )
+            estoque = float(item.get("estoque") or 0)
+            if USAR_ESTOQUE and estoque <= 0:
+                # Produto sem estoque nao segue para o pedido (antes o zero era
+                # lido como "sem controle de estoque" e a venda passava).
+                _venda_encerrar(jid)
+                return _venda_sem_estoque(cfg, item)
+            if USAR_ESTOQUE and quantidade > estoque:
+                limite = (
+                    f"{estoque:g} kg".replace(".", ",")
+                    if por_peso
+                    else f"{int(estoque)} unidade(s)"
+                )
+                _venda_guardar(jid, sessao)
+                return (
+                    _fill(
+                        f"Tenho {limite} de {item['nome']} em estoque agora. "
+                        "Quanto você quer?"
+                    ),
+                    "venda",
+                    "quantidade acima do estoque",
+                )
+            sessao["quantidade"] = quantidade
+            sessao["total"] = round(_venda_preco(item) * quantidade, 2)
+            sessao["etapa"] = "entrega"
+            _venda_guardar(jid, sessao)
+            total_texto = _brl(sessao["total"]) or ""
+            return (
+                _fill(
+                    (
+                        f"Fechado: {item['nome']} por {total_texto}.\n\n"
+                        if total_texto
+                        else ""
+                    )
+                    + _venda_texto(
+                        cfg, "entrega", "Quer retirar na loja ou prefere entrega?"
+                    )
+                ),
+                "venda",
+                "quantidade anotada",
+            )
+
+        if etapa == "entrega":
+            if RETIRADA_RE.search(texto):
+                sessao["retirada"] = True
+                sessao["etapa"] = "pagamento"
+                _venda_guardar(jid, sessao)
+                return _venda_pedir_pagamento(cfg)
+            if ENTREGA_RE.search(texto):
+                sessao["retirada"] = False
+                sessao["etapa"] = "endereco"
+                _venda_guardar(jid, sessao)
+                return (
+                    _fill(
+                        _venda_texto(
+                            cfg,
+                            "endereco",
+                            "Me manda o endereço completo, com o ponto de referência, "
+                            "que eu já passo para a entrega.",
+                        )
+                    ),
+                    "venda",
+                    "entrega: pedir endereco",
+                )
+            return (
+                _fill(
+                    _venda_texto(cfg, "entrega", "Quer retirar na loja ou prefere entrega?")
+                ),
+                "venda",
+                "entrega indefinida",
+            )
+
+        if etapa == "endereco":
+            if len(texto) < 8:
+                return (
+                    _fill(
+                        _venda_texto(
+                            cfg,
+                            "endereco",
+                            "Me manda o endereço completo, com o ponto de referência, "
+                            "que eu já passo para a entrega.",
+                        )
+                    ),
+                    "venda",
+                    "endereco incompleto",
+                )
+            sessao["endereco"] = texto[:200]
+            sessao["etapa"] = "pagamento"
+            _venda_guardar(jid, sessao)
+            return _venda_pedir_pagamento(cfg)
+
+        if etapa == "nome":
+            nome_cli = str(texto or "").strip()[:80]
+            if len(nome_cli) < 2:
+                return (
+                    _fill("Me diz seu nome completo, por favor."),
+                    "venda",
+                    "nome invalido",
+                )
+            sessao["nome_cliente"] = nome_cli
+            # Grava o pedido agora que temos nome.
+            numero = criar_pedido_whatsapp(jid, sessao, cfg, nome=nome_cli)
+            resposta = _venda_resumo(sessao, cfg, numero=numero or "")
+            _venda_encerrar(jid)
+            return (
+                _fill(resposta),
+                "venda",
+                f"pedido {numero} gravado" if numero else "pedido sem gravar",
+            )
+
+        if etapa == "pagamento":
+            pagamento = _venda_pagamento(texto, cfg)
+            if not pagamento:
+                return _venda_pedir_pagamento(cfg)
+            sessao["pagamento"] = pagamento
+            # Telefone vem do WhatsApp (jid). Nome: do pushName ou do que o
+            # cliente informar. Se nao tiver, pede antes de gravar o pedido.
+            nome_cli = (nome or sessao.get("nome_cliente") or "").strip()
+            if nome_cli:
+                sessao["nome_cliente"] = nome_cli
+            if not nome_cli:
+                sessao["etapa"] = "nome"
+                _venda_guardar(jid, sessao)
+                return (
+                    _fill(
+                        "Me diz seu nome completo, por favor, para eu registrar o pedido."
+                    ),
+                    "venda",
+                    "pedir nome do cliente",
+                )
+            # O pedido fechado vira pedido DE VERDADE na tabela `pedidos` (tela
+            # de Pedidos do app). Sem banco, o resumo sai igual e a equipe
+            # registra na mao: nunca inventamos um numero que nao existe.
+            numero = criar_pedido_whatsapp(jid, sessao, cfg, nome=nome_cli)
+            resposta = _venda_resumo(sessao, cfg, numero=numero or "")
+            base = f"{sessao['item']['nome']} x {sessao['quantidade']:g}"
+            _venda_encerrar(jid)
+            return (
+                _fill(resposta),
+                "venda",
+                f"pedido {numero} gravado: {base}" if numero else f"pedido sem gravar: {base}",
+            )
+
+    # Sem sessao: confirmacao curta depois da oferta abre a compra.
+    if SIM_RE.match(texto):
+        item = _venda_escolher(jid, texto)
+        if item is None and not _oferta_itens(jid):
+            # A oferta veio do modelo, nao da lista do catalogo.
+            item = _venda_item_da_resposta(jid)
+        if not item:
+            return None
+        if USAR_ESTOQUE and float(item.get("estoque") or 0) <= 0:
+            # Oferta sem estoque nao vira pedido: o cliente ouve que esta em falta.
+            return _venda_sem_estoque(cfg, item)
+        resposta = _venda_abrir(jid, item, cfg, nome=nome)
+        if not resposta:
+            return None
+        return resposta, "venda", "compra iniciada"
+    # "quero esse/essa/este produto/item/racao": intencao de compra que nomeia o
+    # item com pronome. Cobre o caso em que o bot ofereceu um produto ("voce
+    # gostaria de comprar esse produto?") e o cliente responde "quero esse".
+    if QUERO_ITEM_RE.match(texto):
+        item = _venda_escolher(jid, texto)
+        if item is None:
+            item = _venda_item_da_resposta(jid)
+        if item is not None:
+            nomes_item = _venda_tokens(item.get("nome") or "") | set(
+                item.get("palavras") or ()
+            )
+            termos_msg = {
+                t
+                for t in _venda_tokens(texto)
+                if (len(t) >= 3 or t.isdigit())
+                and t not in PALAVRAS_VAZIAS
+                and t not in VAZIAS_VENDA
+                and t not in UNIDADES_VENDA
+            }
+            if termos_msg and not (termos_msg <= nomes_item):
+                item = None
+        if item is not None:
+            if USAR_ESTOQUE and float(item.get("estoque") or 0) <= 0:
+                return _venda_sem_estoque(cfg, item)
+            resposta = _venda_abrir(jid, item, cfg, nome=nome)
+            if resposta:
+                return resposta, "venda", f"compra iniciada: {item['nome']}"
+    # Lista com UM item e "quero essa racao": e a compra daquele item. A busca do
+    # catalogo rodava antes, reabria a lista inteira de racoes e o cliente repetia
+    # a escolha sem a venda comecar (o bot parecia perdido).
+    oferta = _oferta_itens(jid)
+    if len(oferta) == 1 and len(texto) <= 60 and QUERO_ITEM_RE.match(texto):
+        item = oferta[0]
+        nomes_item = _venda_tokens(item.get("nome") or "") | set(
+            item.get("palavras") or ()
+        )
+        # Termos do pedido mantendo a especie ("gato"): "quero racao de gato"
+        # nao compra o potinho do peixe que esta na tela.
+        termos_msg = {
+            t
+            for t in _venda_tokens(texto)
+            if (len(t) >= 3 or t.isdigit())
+            and t not in PALAVRAS_VAZIAS
+            and t not in VAZIAS_VENDA
+            and t not in UNIDADES_VENDA
+        }
+        if termos_msg <= nomes_item:
+            if USAR_ESTOQUE and float(item.get("estoque") or 0) <= 0:
+                return _venda_sem_estoque(cfg, item)
+            resposta = _venda_abrir(jid, item, cfg, nome=nome)
+            if resposta:
+                return resposta, "venda", f"compra iniciada: {item['nome']}"
+    return None
+
+
+def _venda_sem_estoque(cfg, item):
+    """Resposta para produto zerado no estoque: nunca abre pedido. """
+    texto = _venda_texto(
+        cfg,
+        "sem_estoque",
+        "No momento {produto} está em falta. Vou confirmar com a equipe e já te "
+        "respondo por aqui.",
+    )
+    return (
+        _fill(texto.replace("{produto}", item["nome"])),
+        "venda",
+        f"sem estoque: {item['nome']}",
+    )
+
+
+def _venda_pedir_pagamento(cfg):
+    formas = [str(f).strip() for f in (cfg.get("formas_pagamento") or []) if str(f).strip()]
+    lista = _join(formas)
+    padrao = "Como prefere pagar?"
+    if lista:
+        padrao = "Como prefere pagar? Aceitamos " + lista + "."
+    texto = _venda_texto(cfg, "pagamento", padrao)
+    if "{formas}" in texto:
+        texto = texto.replace("{formas}", lista or "as formas que a equipe confirmar")
+    return (
+        _fill(texto),
+        "venda",
+        "pedir forma de pagamento",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pedido de verdade no banco (aparece na tela de Pedidos do app)
+# ---------------------------------------------------------------------------
+# O pedido fechado no WhatsApp ficava so no log do bot. Agora ele e gravado na
+# tabela `pedidos` (a mesma do PDV e do e-commerce), com numero PED-, itens,
+# pagamento e entrega: a equipe ve na tela de Pedidos e segue o fluxo normal.
+PEDIDOS_GRAVAR = os.getenv("BOT_PEDIDOS_GRAVAR", "1").strip().lower() not in (
+    "0",
+    "nao",
+    "não",
+    "false",
+    "",
+)
+BOT_OPERADOR = os.getenv("BOT_OPERADOR", "Bot WhatsApp").strip() or "Bot WhatsApp"
+# (trecho normalizado, tipo do enum TipoPagamento, guarda o nome da forma)
+PAGAMENTO_TIPOS = (
+    ("pix", "pix", False),
+    ("debito", "cartaoDebito", False),
+    ("credito", "cartaoCredito", False),
+    ("dinheiro", "dinheiro", False),
+    ("especie", "dinheiro", False),
+    ("refeicao", "alimentacao", True),
+    ("alimentacao", "alimentacao", True),
+    ("boleto", "boleto", False),
+    ("transferencia", "transferencia", False),
+)
+
+
+def _venda_item_json(sessao):
+    """Item no formato de `Pedido.produtos` (ItemPedido.fromMap do app)."""
+    item = sessao["item"]
+    por_peso = sessao["por_peso"]
+    quantidade = float(sessao["quantidade"])
+    unidade = str(item.get("unidade_venda") or "").strip()
+    if not unidade:
+        unidade = "kg" if por_peso else "unidade"
+    return {
+        "id": str(item.get("id") or uuid.uuid4()),
+        "nome": item["nome"],
+        "quantidade": round(quantidade, 3),
+        "preco": round(_venda_preco(item), 2),
+        "observacao": None,
+        "idVariacao": None,
+        "fornecedorNome": item.get("fornecedor_nome") or None,
+        "vendedorId": None,
+        "vendedorNome": None,
+        "adicionais": [],
+        "unidadeVenda": unidade,
+        "quantidadeBaixa": round(quantidade, 3),
+        "precoSemPromocao": round(float(item.get("preco") or 0), 2),
+        "isBonus": False,
+        "is_bonus": False,
+    }
+
+
+def _venda_pagamento_json(nome, valor):
+    """Pagamento no formato de `Pedido.pagamentos` (PagamentoPedido.fromMap)."""
+    chave = _norm(nome)
+    tipo, nome_forma = "outro", (nome or "outro")
+    for termo, tipo_enum, guarda_nome in PAGAMENTO_TIPOS:
+        if termo in chave:
+            tipo = tipo_enum
+            nome_forma = (nome or tipo) if guarda_nome else None
+            break
+    return {
+        "id": str(uuid.uuid4()),
+        "tipo": tipo,
+        "tipoOriginal": None,
+        "nomeForma": nome_forma,
+        "valor": round(float(valor or 0), 2),
+        "parcelas": None,
+        "numeroParcela": None,
+        "parcelamentoId": None,
+        "dataVencimento": None,
+        "recebido": False,
+        "dataRecebimento": None,
+        "nomePagador": None,
+        "observacao": None,
+        "valorRecebido": None,
+        "troco": None,
+        "desconto": None,
+        "acrescimo": None,
+    }
+
+
+def _venda_delivery_json(sessao, agora):
+    """Entrega no formato de `Pedido.delivery_info` (DeliveryInfo.fromMap)."""
+    if sessao.get("retirada"):
+        return None
+    return {
+        "id": str(uuid.uuid4()),
+        "enderecoId": None,
+        "logradouro": sessao.get("endereco") or "",
+        "numero": "",
+        "bairro": "",
+        "cidade": "",
+        "uf": "",
+        "cep": "",
+        "taxaEntrega": 0,
+        "valorParaTroco": None,
+        "status": "Pendente",
+        "motoristaId": None,
+        "motoristaNome": None,
+        "dataSaida": None,
+        "dataEntrega": None,
+        "dataPedido": agora.isoformat(),
+        "observacoes": "Pedido feito pelo WhatsApp",
+        "previsaoEntrega": None,
+    }
+
+
+def criar_pedido_whatsapp(jid, sessao, cfg, nome=""):
+    """Grava o pedido fechado na tabela `pedidos`. Devolve o numero (PED-...) ou None.
+
+    Nunca levanta excecao: sem banco, sem permissao de escrita ou sem
+    BOT_EMPRESA_ID o bot volta ao comportamento antigo (so registra no log) e não
+    promete numero de pedido ao cliente.
+    """
+    if not PEDIDOS_DSN or not CATALOGO_EMPRESA or not PEDIDOS_GRAVAR:
+        return None
+    try:
+        import pg8000.native
+    except ImportError:
+        log("pg8000 ausente: pedido do WhatsApp nao sera gravado no banco")
+        return None
+    telefone = _so_digitos(str(jid or "").split("@")[0]) or None
+    agora = datetime.datetime.now(datetime.timezone.utc)
+    total = round(float(sessao.get("total") or 0), 2)
+    itens = [_venda_item_json(sessao)]
+    pagamentos = [_venda_pagamento_json(sessao.get("pagamento"), total)]
+    entrega = _venda_delivery_json(sessao, agora)
+    observacoes = "Pedido feito pelo WhatsApp"
+    if entrega:
+        observacoes += " - entrega: " + (sessao.get("endereco") or "")
+    partes = _dsn_partes(PEDIDOS_DSN)
+    extra = {}
+    if partes["sslmode"] in ("require", "verify-ca", "verify-full"):
+        import ssl
+
+        extra["ssl_context"] = ssl.create_default_context()
+    conn = None
+    try:
+        conn = pg8000.native.Connection(
+            user=partes["user"],
+            password=partes["password"],
+            host=partes["host"],
+            port=partes["port"],
+            database=partes["database"],
+            timeout=PEDIDOS_TIMEOUT,
+            **extra,
+        )
+        conn.run("SET statement_timeout = '10s'")
+        # Trava o contador enquanto gera o numero: dois pedidos ao mesmo tempo
+        # (dois clientes, dois workers) nao podem sair com o mesmo PED-.
+        # O pg8000.native autocommita cada comando, entao a trava e de SESSAO
+        # (a de transacao terminaria no fim do SELECT e nao seguraria nada).
+        conn.run("SELECT pg_advisory_lock(918273645)")
+        cliente_id = None
+        cliente_nome = (nome or "").strip() or None
+        if telefone:
+            achado = conn.run(
+                "SELECT id, nome FROM clientes WHERE empresa_id = :empresa "
+                "AND regexp_replace(coalesce(telefone, ''), '[^0-9]', '', 'g') "
+                "LIKE :tel ORDER BY updated_at DESC NULLS LAST LIMIT 1",
+                empresa=CATALOGO_EMPRESA,
+                tel="%" + telefone[-8:],
+            )
+            if achado:
+                cliente_id = str(achado[0][0] or "").strip() or None
+                cliente_nome = str(achado[0][1] or "").strip() or cliente_nome
+        linha = conn.run(
+            "SELECT coalesce(max(nullif(regexp_replace(numero, '[^0-9]', '', "
+            "'g'), '')::int), 0) FROM pedidos "
+            "WHERE empresa_id = :empresa AND numero LIKE 'PED-%'",
+            empresa=CATALOGO_EMPRESA,
+        )
+        numero = "PED-%04d" % (int(linha[0][0] or 0) + 1)
+        conn.run(
+            "INSERT INTO pedidos ("
+            "id, empresa_id, numero, data_pedido, cliente_id, cliente_nome, "
+            "cliente_telefone, cliente_endereco, itens, produtos, servicos, "
+            "pagamentos, materiais_consumidos, delivery_info, total, status, "
+            "operador, origem, observacoes, created_at, updated_at, recebido, "
+            "sync, desconto_total, acrescimo_total"
+            ") VALUES ("
+            ":id, :empresa, :numero, :data_pedido, :cliente_id, :cliente_nome, "
+            ":cliente_telefone, :cliente_endereco, cast(:itens as jsonb), "
+            "cast(:itens as jsonb), cast(:servicos as jsonb), "
+            "cast(:pagamentos as jsonb), cast(:materiais as jsonb), "
+            "cast(:delivery as jsonb), :total, :status, :operador, :origem, "
+            ":observacoes, :criado, :atualizado, false, false, 0, 0"
+            ")",
+            id=str(uuid.uuid4()),
+            empresa=CATALOGO_EMPRESA,
+            numero=numero,
+            data_pedido=agora,
+            cliente_id=cliente_id,
+            cliente_nome=cliente_nome,
+            cliente_telefone=telefone,
+            cliente_endereco=sessao.get("endereco") or None,
+            itens=json.dumps(itens, ensure_ascii=False),
+            servicos=json.dumps([], ensure_ascii=False),
+            pagamentos=json.dumps(pagamentos, ensure_ascii=False),
+            materiais=json.dumps([], ensure_ascii=False),
+            delivery=json.dumps(entrega, ensure_ascii=False) if entrega else None,
+            total=total,
+            status="Pendente",
+            operador=BOT_OPERADOR,
+            origem="WhatsApp",
+            observacoes=observacoes,
+            criado=agora,
+            atualizado=agora,
+        )
+        # pg8000.native autocommita: o INSERT acima ja esta gravado.
+        log(f"pedido {numero} gravado no banco ({jid})")
+        return numero
+    except Exception as e:
+        log(f"nao consegui gravar o pedido de {jid}: {type(e).__name__}: {e}")
+        return None
+    finally:
+        if conn:
+            try:
+                conn.run("SELECT pg_advisory_unlock(918273645)")
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def foco_config(cfg):
@@ -1753,7 +2994,7 @@ def _contexto_catalogo(text):
         linha = "- " + it["nome"]
         if preco:
             linha += f": {preco}"
-        if it["estoque"] <= 0:
+        if USAR_ESTOQUE and it["estoque"] <= 0:
             linha += " (em falta)"
         linhas.append(linha)
     return "\n".join(linhas)
@@ -1848,6 +3089,15 @@ def send(jid, text):
     if _numero_ignorado(jid):
         log(f"nao enviei para {jid}: numero em BOT_IGNORAR_NUMEROS")
         return None
+    # Teto global de envios por minuto. Sem ele, conversa em loop (um ou varios
+    # contatos) mandava mensagem sem parar e derrubava o bot/container.
+    if not _reservar_envio_global():
+        log(
+            f"nao enviei para {jid}: teto de {MAX_ENVIOS_MINUTO} envios/min "
+            "atingido — pausando o bot"
+        )
+        set_global_pause(PAUSA_LOOP_MIN)
+        return None
     resp = http_json(
         f"{EVOLUTION_URL}/message/sendText/{INSTANCE}",
         {"number": jid.split("@")[0], "text": text},
@@ -1855,10 +3105,12 @@ def send(jid, text):
     )
     if isinstance(resp, dict):
         remember_sent((resp.get("key") or {}).get("id"))
+        with _loop_lock:
+            _ultimas_respostas[jid].append(time.time())
     return resp
 
 
-def compose_reply(jid, text):
+def compose_reply(jid, text, nome=""):
     """Decide a resposta sem enviar nada. Devolve (texto, origem, detalhe).
 
     Ordem das regras (da mais certeira para a mais aberta):
@@ -1874,11 +3126,25 @@ def compose_reply(jid, text):
     for gatilho, resposta in bloqueios.items():
         if _casa_termo(gatilho, text):
             return _fill(resposta), "bloqueio", gatilho
+    # Venda do inicio ao fim: compra em andamento (quantidade -> entrega ->
+    # pagamento) e o "sim" que confirma o que foi oferecido. Sem isso o cliente
+    # aprovava o produto e caia em "fora do tema" — a venda morria ali.
+    resposta_venda = _venda_continuar(jid, text, config, nome=nome)
+    if resposta_venda:
+        return resposta_venda
     # Intencao de compra nao pode cair na consulta de status ("quero fazer um pedido").
     if PEDIDO_FAZER_RE.search(text) and not re.search(
         r"(?i)(meu|meus|status|onde|quando|chegou|chega|rastre|andamento|pago|entregue)",
         text,
     ):
+        # "fazer o pedido" logo depois de uma oferta e a compra DESSE item: sem
+        # isso o cliente ouvia "me passa o numero do pedido" (consulta de status)
+        # ou "me diz qual item" e a venda recomecava do zero.
+        item = _venda_escolher(jid, text) or _venda_item_da_resposta(jid)
+        if item:
+            resposta = _venda_abrir(jid, item, config, nome=nome)
+            if resposta:
+                return resposta, "venda", "pedido novo: compra iniciada"
         novo = str(config.get("pedido_novo") or "").strip() or CATALOGO_TEXTO
         return _fill(novo), "pedido", "novo pedido"
     # Pedido vem ANTES do filtro de preco: "quanto ficou meu pedido?" tem resposta real.
@@ -1894,7 +3160,54 @@ def compose_reply(jid, text):
             return _fill(str(config.get("pedido") or "").strip() or PEDIDO_TEXT), "pedido", "pedido nao encontrado"
         # Pedido/status/confirmacao sem numero: pergunta o numero do pedido para confirmar.
         return _fill(PEDIDO_ASK), "pedido", "pedidos: pedir numero"
+    # Escolha de produto na lista que o bot acabou de mostrar: tem prioridade sobre
+    # uma nova busca no catalogo (que reabria a lista inteira e a venda morria).
+    # Pergunta de preco segue para o fallback de preco (nao abre venda).
+    if not MONEY_RE.search(text):
+        escolhido, parecidos = _venda_nome_na_lista(jid, text)
+        if escolhido:
+            resposta = _venda_abrir(jid, escolhido, config, nome=nome)
+            if resposta:
+                return resposta, "venda", f"escolha na lista: {escolhido['nome']}"
+            return _venda_sem_estoque(config, escolhido)
+        if parecidos:
+            _oferta_lembrar(jid, parecidos)
+            return (
+                _fill(_formata_catalogo(parecidos, text)),
+                "catalogo",
+                f"{len(parecidos)} item(ns) da lista",
+            )
     # --- catalogo: o que a loja tem de verdade (nome, preco e estoque do sistema) ---
+    # "e de 20 kilos?" aproveita a marca dita na mensagem anterior.
+    busca = _catalogo_com_contexto(jid, text)
+    ordem_preco = None
+    if PRECO_RE.search(busca):
+        # "mais barata" x "mais cara": o preco ordena a lista.
+        ordem_preco = "desc" if re.search(r"(?i)mais\s+car[oa]s?", busca) else "asc"
+    # Comparacao entre marcas ("diferenca entre special dog e golden"): o modelo de
+    # 3B inventava vantagem de marca. Quem compara e a equipe.
+    if COMPARA_RE.search(busca):
+        return _fill(FALLBACK), "fallback_fato", "comparacao entre produtos"
+    # "tem promocao hoje?": desconto real do cadastro, nao o produto que tem
+    # "Promocao" no nome (cartazete, brinquedo).
+    if CATALOGO_DSN and PROMO_RE.search(busca):
+        promo = _catalogo_promocoes(busca)
+        if promo:
+            _oferta_lembrar(jid, promo)
+            return (
+                _fill(_formata_catalogo(promo)),
+                "catalogo",
+                f"{len(promo)} promoção(ões)",
+            )
+        # Sem desconto ativo no cadastro: diz isso em vez de cair em "fora do tema".
+        return (
+            _fill(
+                "Nenhum produto está com promoção ativa agora: o preço que eu passo "
+                "já é o preço de hoje."
+            ),
+            "catalogo",
+            "sem promocao",
+        )
     if CATALOGO_DSN and _catalogo_quer_ver(text):
         resumo = _catalogo_resumo(config)
         return _fill(resumo or CATALOGO_TEXTO), "catalogo", "resumo"
@@ -1920,47 +3233,67 @@ def compose_reply(jid, text):
         texto_conselho = str(config.get("conselho") or "").strip() or CONSELHO_TEXT
         return _fill(texto_conselho), "conselho", None
     if CATALOGO_DSN and (
-        _catalogo_quer_item(text) or PROBLEMA_RE.search(text)
-    ) and _catalogo_termos(text):
+        _catalogo_quer_item(busca)
+        or PROBLEMA_RE.search(busca)
+        or (_pesos_texto(busca) and _catalogo_quer_lista(busca))
+    ) and _catalogo_termos(busca):
         # "meu gato esta com pulga": busca pelo problema, nao pela especie.
-        problema = bool(PROBLEMA_RE.search(text)) and not _catalogo_quer_item(text)
-        itens = _catalogo_buscar(text, sem_animais=problema)
-        if itens and _catalogo_tem_item_do_assunto(text, itens):
-            pergunta = _pergunta_pet(text, itens, config)
+        problema = bool(PROBLEMA_RE.search(busca)) and not _catalogo_quer_item(busca)
+        _lembrar_busca(jid, busca)
+        itens = _catalogo_buscar(
+            busca,
+            limite=_limite_catalogo(busca),
+            sem_animais=problema,
+            ordem_preco=ordem_preco,
+        )
+        if itens and _catalogo_tem_item_do_assunto(busca, itens):
+            pergunta = _pergunta_pet(busca, itens, config)
             if pergunta:
                 return _fill(pergunta), "catalogo", "qual pet"
+            # O que foi oferecido vira a compra se o cliente responder "sim".
+            _oferta_lembrar(jid, itens)
             return (
-                _fill(_formata_catalogo(itens, text, sem_animais=problema)),
+                _fill(_formata_catalogo(itens, busca, sem_animais=problema)),
                 "catalogo",
                 f"{len(itens)} item(ns)",
             )
-        itens = _catalogo_categoria(text)
+        itens = _catalogo_categoria(busca)
         if itens:
+            _oferta_lembrar(jid, itens)
             return _fill(_formata_catalogo(itens)), "catalogo", "categoria"
         if not _tem_substantivo_produto(text):
             return _fill(FALLBACK), "fallback_fato", "nao e produto"
         return _fill(CATALOGO_VAZIO), "catalogo_vazio", None
     # Substantivo de produto puro sem verbo de compra ("coleira para gato",
     # "raca golden cachorro"): tenta o catalogo antes de chamar o modelo.
-    if CATALOGO_DSN and ITEM_NOME_RE.search(text) and _catalogo_termos(text):
-        busca = text
-        itens = _catalogo_buscar(busca)
-        if not itens or not _catalogo_tem_item_do_assunto(text, itens):
+    if CATALOGO_DSN and ITEM_NOME_RE.search(busca) and _catalogo_termos(busca):
+        _lembrar_busca(jid, busca)
+        pesos = _pesos_texto(busca)
+        itens = _catalogo_buscar(
+            busca, limite=_limite_catalogo(busca), ordem_preco=ordem_preco
+        )
+        if not itens or not _catalogo_tem_item_do_assunto(busca, itens):
             # Busca mais solta: so o primeiro substantivo (ex. "coleira"),
-            # sem exigir que todos os termos casem.
-            busca = _catalogo_termos(text)[0]
-            itens = _catalogo_buscar(busca)
-        if itens and _catalogo_tem_item_do_assunto(text, itens):
-            pergunta = _pergunta_pet(text, itens, config)
+            # sem exigir que todos os termos casem — mas o tamanho pedido vale.
+            itens = _catalogo_buscar(
+                _catalogo_termos(busca)[0],
+                limite=_limite_catalogo(busca),
+                pesos=pesos,
+                ordem_preco=ordem_preco,
+            )
+        if itens and _catalogo_tem_item_do_assunto(busca, itens):
+            pergunta = _pergunta_pet(busca, itens, config)
             if pergunta:
                 return _fill(pergunta), "catalogo", "qual pet"
+            _oferta_lembrar(jid, itens)
             return (
                 _fill(_formata_catalogo(itens, busca)),
                 "catalogo",
                 f"{len(itens)} item(ns)",
             )
-        itens = _catalogo_categoria(text)
+        itens = _catalogo_categoria(busca)
         if itens:
+            _oferta_lembrar(jid, itens)
             return _fill(_formata_catalogo(itens)), "catalogo", "categoria"
         if not _tem_substantivo_produto(text):
             return _fill(FALLBACK), "fallback_fato", "nao e produto"
@@ -1985,7 +3318,25 @@ def compose_reply(jid, text):
         return _fill(FALLBACK), "fallback_fato", "tema sem cadastro"
     # Cortesia curta ("bom dia", "obrigado"): resposta fixa, o modelo nao acrescenta nada.
     if len(text) <= 60 and SAUDACAO_RE.search(text):
-        return _fill(str(config.get("saudacao") or "").strip() or SAUDACAO_TEXT), "saudacao", None
+        saudacao_cfg = str(config.get("saudacao") or "").strip()
+        norma = _norm(text)
+        dia = None
+        if "bom dia" in norma:
+            dia = "Bom dia"
+        elif "boa tarde" in norma:
+            dia = "Boa tarde"
+        elif "boa noite" in norma:
+            dia = "Boa noite"
+        if saudacao_cfg:
+            if dia:
+                # Troca o "Oi!" inicial pela saudacao do dia, sem perder o resto.
+                saudacao_cfg = re.sub(
+                    r"^oi!?\s*", dia + "! ", saudacao_cfg, count=1, flags=re.I
+                )
+            return _fill(saudacao_cfg), "saudacao", None
+        if dia:
+            return _fill(dia + "! Como posso ajudar?"), "saudacao", None
+        return _fill(SAUDACAO_TEXT), "saudacao", None
     if len(text) <= 60 and AGRADECIMENTO_RE.search(text):
         return (
             _fill(str(config.get("agradecimento") or "").strip() or AGRADECIMENTO_TEXT),
@@ -2043,6 +3394,9 @@ def compose_reply(jid, text):
         return _fill(FALLBACK), "fallback_fato", f"ia citou {proibidos[0]}"
     if FACT_RE.search(answer) and (config or not EXTRA_INFO):
         return _fill(FALLBACK), "fallback_fato", None
+    # A resposta da IA ofereceu um produto especifico: guarda esse item para o
+    # "sim" do cliente virar pedido em vez de cair em fora do tema.
+    _oferta_destacar(jid, answer)
     return answer, "modelo", None
 
 
@@ -2052,6 +3406,12 @@ def handle(jid, text, name):
         return
     if is_muted(jid):
         log(f"{jid} esta em pausa — nao respondi")
+        return
+    # Loop com outro bot: para ANTES de gerar resposta e pausa o contato.
+    # Sem isso a conversa seguia sem fim (o bot caiu respondendo a outro bot).
+    if _loop_estourou(jid, text):
+        log(f"loop detectado com {jid}: nao respondi e pausei o contato")
+        mute_for(jid, LOOP_MUTE_MIN, "possivel bot do outro lado (loop)")
         return
     if not in_active_hours():
         log(f"fora da janela {ACTIVE_HOURS} — nao respondi {jid}")
@@ -2071,16 +3431,24 @@ def handle(jid, text, name):
     if not within_rate(jid):
         log(f"rate-limit {jid} (>{MAX_REPLIES_HOUR}/h) — nao respondi")
         return
-    answer, origem, detalhe = compose_reply(jid, text)
+    answer, origem, detalhe = compose_reply(jid, text, nome=name or "")
     record_question(jid, name, text, answer, origem, detalhe)
     if not answer:
         log(f"sem resposta para {jid} ({origem} {detalhe or ''})")
         return
+    # Resposta identica a anterior nao sai de novo: e o padrao de conversa em
+    # loop (o outro bot responde igual e a conversa nunca termina).
+    if _texto_norm(answer) == _texto_norm(_ultima_resposta_texto(jid)):
+        log(f"resposta igual a anterior para {jid} — nao enviei")
+        return
+    # Guarda o que o cliente acabou de ler: o proximo "sim" aponta para este texto.
+    _lembrar_resposta(jid, answer)
     if INTRO and time.time() - last_intro.get(jid, 0) > 12 * 3600:
         answer = f"{_fill(INTRO)}\n\n{answer}"
         last_intro[jid] = time.time()
     try:
-        send(jid, answer)
+        if send(jid, answer) is None:
+            return
         replies[jid].append(time.time())
         marca = origem + (f"/{detalhe[:18]}" if detalhe else "")
         log(f"respondido {jid} ({name or 'sem nome'}) em [{marca}] | {len(answer)} chars")
@@ -2106,6 +3474,7 @@ def worker():
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
     protocol_version = "HTTP/1.1"
 
     def _reply(self, code, body=b'{"ok":true}'):
@@ -2221,13 +3590,27 @@ class Handler(BaseHTTPRequestHandler):
                 resume_bot()
                 return self._reply(200, b'{"paused": false}')
             texto = str(body.get("text") or "").strip()[:MAX_INPUT]
+            nome_teste = str(body.get("nome") or "").strip()[:80]
             if not texto:
                 return self._reply(400, b'{"error":"texto vazio"}')
             # Teste simulando um cliente: manda o telefone e a consulta de pedido roda de verdade.
             telefone = re.sub(r"\D", "", str(body.get("telefone") or ""))
             jid_teste = f"{telefone}@s.whatsapp.net" if len(telefone) >= 10 else "__app__"
             inicio = time.time()
-            resposta, origem, detalhe = compose_reply(jid_teste, texto)
+            try:
+                resposta, origem, detalhe = compose_reply(jid_teste, texto, nome=nome_teste)
+            except Exception as e:
+                log(f"ERRO /chat: {type(e).__name__}: {e}")
+                return self._reply(
+                    500,
+                    json.dumps({"error": f"{type(e).__name__}: {e}"}).encode(),
+                )
+            # Mesma memoria do WhatsApp: o teste pelo app tambem tem que aceitar
+            # o "desejo adquirir" logo depois da oferta.
+            try:
+                _lembrar_resposta(jid_teste, resposta)
+            except Exception as e:
+                log(f"ERRO _lembrar_resposta: {type(e).__name__}: {e}")
             ms = int((time.time() - inicio) * 1000)
             log(f"teste pelo app [{origem}] {texto[:60]}")
             return self._reply(

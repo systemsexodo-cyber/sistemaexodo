@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:intl/intl.dart';
 import '../models/produto.dart';
 import '../models/estoque_historico.dart';
+import 'excel_export_io.dart' if (dart.library.html) 'excel_export_web.dart';
 import '../pages/html_helper_web.dart' if (dart.library.io) 'local_storage_service_stub.dart';
 
 /// Serviço para exportar produtos para Excel e CSV
@@ -129,7 +130,8 @@ class ExcelExportService {
 
   /// Exporta o Inventário de Estoque para Contabilidade (xlsx)
   /// Contém: Código, Nome, Unidade, Quantidade, Valor Unitário (Custo), Valor Total
-  static void exportarInventarioContabilidade(List<Produto> produtos) {
+  static Future<String?> exportarInventarioContabilidade(
+      List<Produto> produtos) async {
     debugPrint('>>> [InventoryExport] Gerando inventário contábil para ${produtos.length} produtos...');
     
     try {
@@ -182,10 +184,12 @@ class ExcelExportService {
       excel.updateCell(sheetName, CellIndex.indexByColumnRow(columnIndex: 5, rowIndex: footerRow), somaTotal);
 
       final bytes = excel.encode();
-      if (bytes != null && kIsWeb) {
-        final dataStr = DateFormat('dd-MM-yyyy').format(DateTime.now());
-        downloadBytes(bytes, "inventario_estoque_$dataStr.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+      if (bytes == null) {
+        throw Exception('Não foi possível gerar o arquivo Excel.');
       }
+      final dataStr = DateFormat('dd-MM-yyyy').format(DateTime.now());
+      return salvarArquivoExcel(
+          bytes, "inventario_estoque_$dataStr.xlsx");
     } catch (e) {
       debugPrint('>>> [InventoryExport] ❌ ERRO: $e');
       rethrow;
@@ -194,7 +198,10 @@ class ExcelExportService {
 
   /// Exporta o Inventário Retroativo
   /// Calcula o estoque na data desejada reconstruindo a partir dos movimentos
-  static void exportarInventarioRetroativo(List<Produto> produtos, List<EstoqueHistorico> historico, DateTime dataAlvo) {
+  static Future<String?> exportarInventarioRetroativo(
+      List<Produto> produtos,
+      List<EstoqueHistorico> historico,
+      DateTime dataAlvo) async {
     debugPrint('>>> [InventoryExport] Gerando inventário retroativo (${DateFormat('dd/MM/yyyy').format(dataAlvo)}) para ${produtos.length} produtos...');
     
     try {
@@ -258,10 +265,12 @@ class ExcelExportService {
       excel.updateCell(sheetName, CellIndex.indexByColumnRow(columnIndex: 5, rowIndex: footerRow), somaTotal);
 
       final bytes = excel.encode();
-      if (bytes != null && kIsWeb) {
-        final dataStr = DateFormat('yyyyMMdd').format(dataAlvo);
-        downloadBytes(bytes, "inventario_estoque_retroativo_$dataStr.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+      if (bytes == null) {
+        throw Exception('Não foi possível gerar o arquivo Excel.');
       }
+      final dataStr = DateFormat('yyyyMMdd').format(dataAlvo);
+      return salvarArquivoExcel(
+          bytes, "inventario_estoque_retroativo_$dataStr.xlsx");
     } catch (e) {
       debugPrint('>>> [InventoryExport] ❌ ERRO RETROATIVO: $e');
       rethrow;

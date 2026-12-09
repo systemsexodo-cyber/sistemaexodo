@@ -111,6 +111,28 @@ function historicoComPagamento(
   return registros.slice(-36);
 }
 
+// Pix aprovado tambem renova a licenca de instalacao dos computadores da
+// empresa: o cliente pode estar com o app fechado na hora do pagamento.
+async function renovarLicencasDaEmpresa(empresaId: string): Promise<void> {
+  const { data: licencas, error } = await supabase
+    .from("licencas_instalacao")
+    .select("machine_id, expira_em, renovacoes")
+    .eq("empresa_id", empresaId);
+  if (error || !licencas) return;
+  const agora = Date.now();
+  for (const licenca of licencas) {
+    const atual = Date.parse(String(licenca.expira_em ?? ""));
+    const base = Number.isFinite(atual) && atual > agora ? atual : agora;
+    const expiraEm = new Date(base + 30 * 24 * 60 * 60 * 1000).toISOString();
+    await supabase.from("licencas_instalacao").update({
+      expira_em: expiraEm,
+      renovacoes: Number(licenca.renovacoes ?? 0) + 1,
+      bloqueada: false,
+      atualizada_em: new Date().toISOString(),
+    }).eq("machine_id", licenca.machine_id);
+  }
+}
+
 async function liberarMensalidadeAprovada(
   pagamento: JsonObject,
 ): Promise<{ aprovado: boolean; liberado: boolean }> {
@@ -164,6 +186,7 @@ async function liberarMensalidadeAprovada(
   if (error || atualizado !== true) {
     throw new Error("Não foi possível registrar a liberação da empresa.");
   }
+  await renovarLicencasDaEmpresa(empresaId);
   return { aprovado: true, liberado: true };
 }
 

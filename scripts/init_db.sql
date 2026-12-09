@@ -1125,6 +1125,7 @@ CREATE TABLE IF NOT EXISTS public.servicos_realizados (
     servicos jsonb DEFAULT '[]'::jsonb,
     pagamentos jsonb DEFAULT '[]'::jsonb,
     materiais_consumidos jsonb DEFAULT '[]'::jsonb,
+    nfse jsonb,
     empresa_id text NOT NULL DEFAULT '',
     created_at timestamptz DEFAULT now(),
     updated_at timestamptz DEFAULT now()

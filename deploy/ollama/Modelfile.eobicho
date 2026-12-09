@@ -1,0 +1,22 @@
+# Modelo neutro do atendente virtual (base llama3.2:3b).
+#
+# É o mesmo `eobicho` que rodava no Ollama do Windows: a base é a llama3.2:3b
+# sem fine-tune e sem prompt de loja. Todo o texto do atendente vem do
+# ambiente do bot (negocio.json + BOT_PROMPT), então o mesmo modelo atende
+# qualquer empresa.
+#
+# Os parâmetros abaixo são os do modelo do Windows (`ollama show eobicho
+# --parameters`). O bot manda os dele em cada requisição (BOT_NUM_CTX,
+# BOT_NUM_PREDICT, BOT_TEMPERATURE), então estes servem de padrão.
+
+FROM llama3.2:3b
+
+PARAMETER repeat_penalty 1.1
+PARAMETER temperature 0.2
+PARAMETER num_ctx 2048
+PARAMETER num_predict 110
+PARAMETER num_gpu 0
+PARAMETER num_thread 3
+PARAMETER stop "<|start_header_id|>"
+PARAMETER stop "<|end_header_id|>"
+PARAMETER stop "<|eot_id|>"

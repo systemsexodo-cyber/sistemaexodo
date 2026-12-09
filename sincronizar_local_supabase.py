@@ -2998,7 +2998,10 @@ def sincronizar_produtos_rapido(conn, supabase_url, api_key, empresa_ativa=None)
 # ANTES do upload (senão o reenvio vence a exclusão) e nunca toca em registro
 # com alteração local pendente em `_exodo_sync_log`.
 # ─────────────────────────────────────────────────────────────────────────────
-TABELAS_RECONCILIAR_EXCLUSOES = ('produtos',)
+# DESATIVADO em 27/11/2026: esta rotina apagou 6.656 produtos locais porque a
+# nuvem estava incompleta (19 produtos). Nao reativar sem antes garantir que o
+# catalogo local foi enviado para a nuvem.
+TABELAS_RECONCILIAR_EXCLUSOES = ()
 _INTERVALO_RECONCILIACAO_EXCLUSOES = 3600  # 1 h por tabela
 
 
@@ -4011,12 +4014,13 @@ def executar_ciclo_sincronizacao(conn, supabase_url, api_key, on_state_change=No
         atualizar_status_no_supabase(conn, supabase_url, api_key)
         processar_comandos_no_supabase(conn, supabase_url, api_key)
 
-        # Exclusões feitas no site/outro PC precisam sumir daqui ANTES do
-        # upload: senão o reenvio do catálogo local recria o que foi apagado.
-        try:
-            reconciliar_exclusoes_da_nuvem(conn, supabase_url, api_key, empresa_ativa)
-        except Exception as e:
-            print_log(f'[EXCLUSÃO] reconciliação falhou: {e}', Colors.YELLOW)
+        # DESATIVADO em 27/11/2026: a reconciliação de exclusões apagou 6.656
+        # produtos locais porque a nuvem estava incompleta. Nao reativar sem
+        # antes garantir que o catalogo local foi enviado para a nuvem.
+        # try:
+        #     reconciliar_exclusoes_da_nuvem(conn, supabase_url, api_key, empresa_ativa)
+        # except Exception as e:
+        #     print_log(f'[EXCLUSÃO] reconciliação falhou: {e}', Colors.YELLOW)
     
     with conn.cursor() as cur:
         cur.execute("""

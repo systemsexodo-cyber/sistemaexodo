@@ -222,7 +222,7 @@ if getattr(sys, 'frozen', False):
             pynfe.utils.CAMINHO_DATA = alt_data
             pynfe.utils.CAMINHO_MUNICIPIOS = os.path.join(alt_data, "MunIBGE")
             print(f"[OK] Usando MunIBGE externo: {alt_data}")
-from fastapi import FastAPI, HTTPException, Request, Header, Depends
+from fastapi import Body, FastAPI, HTTPException, Request, Header, Depends
 from pydantic import BaseModel
 from typing import List, Optional
 from fastapi.middleware.cors import CORSMiddleware
@@ -396,7 +396,7 @@ def load_identity():
     except: pass
 
 # --- GLOBAIS ---
-BRIDGE_VERSION = "3.5.8"
+BRIDGE_VERSION = "3.5.10"
 
 # Custom encoder for Firestore objects
 def json_serial(obj):
@@ -437,6 +437,25 @@ def emitir_nfce_endpoint(req: RequisicaoEmissao):
         # Salvar no log
         import logging
         logging.error(f"[HTTP ERRO EMISSAO] {e}\n{tb}")
+        # Falha de rede com a SEFAZ nao e defeito do bridge: o cliente precisa
+        # ver que a SEFAZ esta fora do ar, sem o traceback do Python.
+        texto = str(e).lower()
+        sinais_rede = (
+            'timed out', 'timeout', 'max retries', 'connection',
+            'name resolution', 'getaddrinfo', 'failed to resolve',
+        )
+        if any(s in texto for s in sinais_rede):
+            return {
+                "status": "erro",
+                "sem_conexao": True,
+                "mensagem": (
+                    "SEFAZ FORA DO AR\n"
+                    "A SEFAZ nao respondeu.\n"
+                    "A nota NAO foi transmitida. O numero continua reservado.\n"
+                    "Espere 5 a 10 minutos e clique em REENVIAR PENDENTES.\n"
+                    "Se o erro continuar, teste a internet do celular (hotspot)."
+                ),
+            }
         raise HTTPException(status_code=500, detail=f"{str(e)}\n\nTraceback:\n{tb}")
 
 @app.post("/api/nfce/cancelar")
@@ -515,6 +534,32 @@ async def validar_certificado_endpoint(req: Request):
         return resultado
     except Exception as e:
         return {"success": False, "error": str(e)}
+
+@app.post("/api/nfse/emitir")
+def emitir_nfse_endpoint(data: dict = Body(...)):
+    from nfse_handler import emitir_nfse_nacional
+    try:
+        return emitir_nfse_nacional(data)
+    except Exception as e:
+        import traceback
+        logging.error(f"[HTTP ERRO NFSE EMISSAO] {e}\n{traceback.format_exc()}")
+        return {"sucesso": False, "mensagem": str(e)}
+
+@app.post("/api/nfse/consultar")
+def consultar_nfse_endpoint(data: dict = Body(...)):
+    from nfse_handler import consultar_nfse_nacional
+    try:
+        return consultar_nfse_nacional(data)
+    except Exception as e:
+        return {"sucesso": False, "mensagem": str(e)}
+
+@app.post("/api/nfse/cancelar")
+def cancelar_nfse_endpoint(data: dict = Body(...)):
+    from nfse_handler import cancelar_nfse_nacional
+    try:
+        return cancelar_nfse_nacional(data)
+    except Exception as e:
+        return {"sucesso": False, "mensagem": str(e)}
 
 @app.get("/")
 @app.get("/health")

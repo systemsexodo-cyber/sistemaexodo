@@ -24,6 +24,18 @@
   "pedido": "Vou confirmar o seu pedido com a equipe e já te respondo por aqui.",
   "pedido_novo": "Claro! Me diz o que você precisa que eu já vejo o preço e a disponibilidade pra você.",
 
+  "venda": {
+    "chave_pix": "",
+    "quantidade": "Ótimo! Quanto você quer de {produto}? Pode mandar em {unidade}.",
+    "quantidade_ajuda": "Só me diz a quantidade de {produto}, em {unidade}.",
+    "entrega": "Quer retirar na loja ou prefere entrega?",
+    "endereco": "Me manda o endereço completo, com o ponto de referência, que eu já passo para a entrega.",
+    "pagamento": "Como prefere pagar? Aceitamos {formas}.",
+    "cancelado": "Sem problema! Se precisar de outra coisa é só chamar por aqui.",
+    "sem_estoque": "No momento {produto} está em falta. Vou confirmar com a equipe e já te respondo por aqui.",
+    "resumo": "Já anotei seu pedido e passei para a equipe confirmar e separar. Qualquer coisa é só chamar por aqui."
+  },
+
   "catalogo": {
     "minimo_grupo": 80,
     "perguntar_pet": "Temos opções para {pets}. É para qual pet? Assim eu já te passo o preço certo.",

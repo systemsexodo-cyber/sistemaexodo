@@ -13,6 +13,7 @@ import '../custom_app_bar.dart';
 import '../theme.dart';
 import '../widgets/permission_widget.dart';
 import '../models/permissao.dart';
+import '../utils/busca_produtos.dart';
 import 'ajuste_estoque_massa_page.dart';
 import 'entrada_rapida_produtos_page.dart';
 import 'estoque_relatorio_geral_page.dart';
@@ -36,6 +37,12 @@ enum SortOption { codigo, nome, recentes, grupo, unidade }
 class _ProdutosPageState extends State<ProdutosPage> {
   String _busca = '';
   final _buscaController = TextEditingController();
+  // O próprio nó do campo de busca trata as setas: o TextField consome
+  // ArrowUp/ArrowDown e nenhum Focus ancestral recebia o evento.
+  late final FocusNode _buscaFocusNode =
+      FocusNode(onKeyEvent: _handleBuscaKey);
+  List<Produto> _produtosVisiveis = const [];
+  final Map<int, GlobalKey> _itemKeys = {};
   SortOption _sortOption = SortOption.codigo;
   int _selectedIndex = -1; // Índice para navegação por teclado
 
@@ -95,6 +102,7 @@ class _ProdutosPageState extends State<ProdutosPage> {
   @override
   void dispose() {
     _scrollController.dispose();
+    _buscaFocusNode.dispose();
     _buscaController.dispose();
     _precoController.dispose();
     _estoqueController.dispose();
@@ -137,27 +145,66 @@ class _ProdutosPageState extends State<ProdutosPage> {
   }
 
   void _scrollToSelectedIndex() {
-    if (!_scrollController.hasClients || _selectedIndex < 0) return;
+    if (_selectedIndex < 0) return;
 
-    const double itemHeight = 110.0; // Altura calibrada para o cadastro
-    final scrollPosition = _selectedIndex * itemHeight;
-    final viewportHeight = _scrollController.position.viewportDimension;
-    final currentOffset = _scrollController.offset;
-
-    // Se o item estiver fora da visão ou muito perto da borda (margem 10px)
-    const margin = 10.0;
-    if (scrollPosition < (currentOffset + margin) || 
-        (scrollPosition + itemHeight) > (currentOffset + viewportHeight - margin)) {
-      
-      final targetScroll = (scrollPosition - (viewportHeight / 2) + (itemHeight / 2))
-          .clamp(0.0, _scrollController.position.maxScrollExtent);
-          
-      _scrollController.animateTo(
-        targetScroll,
-        duration: const Duration(milliseconds: 300),
+    // Usa a posição real do item: as linhas variam de altura (selos, lote).
+    final ctx = _itemKeys[_selectedIndex]?.currentContext;
+    if (ctx != null) {
+      Scrollable.ensureVisible(
+        ctx,
+        alignment: 0.5,
+        duration: const Duration(milliseconds: 200),
         curve: Curves.easeOutQuart,
       );
+      return;
     }
+
+    if (!_scrollController.hasClients) return;
+    // Fallback para item ainda não construído (fora do cache do ListView).
+    const double itemHeight = 80.0;
+    final scrollPosition = _selectedIndex * itemHeight;
+    final viewportHeight = _scrollController.position.viewportDimension;
+    final targetScroll =
+        (scrollPosition - (viewportHeight / 2) + (itemHeight / 2))
+            .clamp(0.0, _scrollController.position.maxScrollExtent);
+    _scrollController.animateTo(
+      targetScroll,
+      duration: const Duration(milliseconds: 200),
+      curve: Curves.easeOutQuart,
+    );
+  }
+
+  /// Setas no campo de busca: descem/sobem a seleção da lista.
+  KeyEventResult _handleBuscaKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    final tecla = event.logicalKey;
+    if (tecla == LogicalKeyboardKey.arrowDown) {
+      _moverSelecao(1);
+      return KeyEventResult.handled;
+    }
+    if (tecla == LogicalKeyboardKey.arrowUp) {
+      _moverSelecao(-1);
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _moverSelecao(int delta) {
+    final total = _produtosVisiveis.length;
+    if (total == 0) return;
+    setState(() {
+      var novo = _selectedIndex + delta;
+      if (novo < -1) novo = -1;
+      if (novo > total - 1) novo = total - 1;
+      _selectedIndex = novo;
+      // Lazy loading antecipado via teclado
+      if (delta > 0 && _selectedIndex >= _itensVisiveis - 5) {
+        _itensVisiveis += _itensPorPagina;
+      }
+    });
+    _scrollToSelectedIndex();
   }
 
   void _iniciarEdicaoRapida(Produto produto) {
@@ -205,7 +252,8 @@ class _ProdutosPageState extends State<ProdutosPage> {
     });
   }
 
-  void _gerarInventario({required bool isRetroativo, DateTime? dataAlvo}) {
+  Future<void> _gerarInventario(
+      {required bool isRetroativo, DateTime? dataAlvo}) async {
     final service = Provider.of<DataService>(context, listen: false);
     try {
       debugPrint('>>> [ProdutosPage] Gerando inventário (Retroativo: $isRetroativo)...');
@@ -220,20 +268,23 @@ class _ProdutosPageState extends State<ProdutosPage> {
         return;
       }
 
+      final String? caminho;
       if (isRetroativo && dataAlvo != null) {
         // Enviar os produtos e o histórico completo para a reconstrução lógica
-        ExcelExportService.exportarInventarioRetroativo(todosProdutos, service.estoqueHistorico, dataAlvo);
+        caminho = await ExcelExportService.exportarInventarioRetroativo(
+            todosProdutos, service.estoqueHistorico, dataAlvo);
       } else {
         // Inventário atual (apenas produtos ativos com estoque > 0)
         final ativos = todosProdutos.where((p) => p.estoque > 0).toList();
-        ExcelExportService.exportarInventarioContabilidade(ativos);
+        caminho = await ExcelExportService.exportarInventarioContabilidade(ativos);
       }
 
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('✓ Inventário ${isRetroativo ? "Retroativo" : "Atual"} exportado! Verifique a pasta DOWNLOADS'),
+          content: Text('✓ Inventário ${isRetroativo ? "Retroativo" : "Atual"} salvo em:\n${caminho ?? "downloads"}'),
           backgroundColor: isRetroativo ? Colors.amber.shade800 : Colors.amber,
-          duration: const Duration(seconds: 4),
+          duration: const Duration(seconds: 6),
         ),
       );
     } catch (e) {
@@ -528,7 +579,7 @@ class _ProdutosPageState extends State<ProdutosPage> {
                 context: context,
                 initialDate: DateTime(DateTime.now().year - 1, 12, 31),
                 firstDate: DateTime(2023),
-                lastDate: DateTime.now(),
+                lastDate: DateTime(DateTime.now().year, 12, 31),
                 helpText: 'Selecione a data do inventário retroativo',
               );
               if (data != null) {
@@ -548,6 +599,7 @@ class _ProdutosPageState extends State<ProdutosPage> {
   Widget _campoBusca() {
     return TextField(
       controller: _buscaController,
+      focusNode: _buscaFocusNode,
       onChanged: (v) {
         setState(() {
           _busca = v;
@@ -1440,52 +1492,23 @@ class _ProdutosPageState extends State<ProdutosPage> {
         _cacheTotalService != service.produtos.length ||
         _cacheUpdateHash != currentUpdateHash) {
       
+      // Mesma busca do PDV (BuscaProdutos): palavras em qualquer ordem, sem
+      // acento, aceitando pedaço de palavra e pequenos erros de digitação.
+      // Antes a frase digitada era comparada inteira como prefixo de UMA
+      // palavra, então "magnus cat" não achava "MAGNUS GATOS CASTRADOS".
+      final termosBusca =
+          _busca.trim().isEmpty ? const <String>[] : BuscaProdutos.termos(_busca);
+      final consultaNorm = BuscaProdutos.normalizar(_busca);
+
       _cacheFiltrados = service.produtos.where((p) {
         if (_filtroEstoque != null && p.estoque >= _filtroEstoque!) return false;
         if (_filtroGrupo != null && p.grupo != _filtroGrupo) return false;
         if (_filtroUnidade != null && p.unidade != _filtroUnidade) return false;
         if (_filtroAtivo != null && p.ativo != _filtroAtivo) return false;
-        
-        if (_busca.isEmpty) return true;
 
-        final buscaLower = _busca.toLowerCase().trim();
-        final ehNumero = RegExp(r'^[0-9]+$').hasMatch(buscaLower);
+        if (termosBusca.isEmpty) return true;
 
-        if (!ehNumero && buscaLower.length < 2) return true;
-
-        if (ehNumero && p.codigo != null) {
-          final numCodigo = p.codigo!.replaceAll(RegExp(r'[^0-9]'), '');
-          if (numCodigo == buscaLower) return true;
-          return false;
-        }
-
-        if (!ehNumero && p.codigo != null) {
-          final codigoLower = p.codigo!.toLowerCase();
-          if (codigoLower.startsWith(buscaLower)) return true;
-        }
-
-        if (!ehNumero) {
-          final nomePalavras = p.nome
-              .toLowerCase()
-              .replaceAll(RegExp(r'[0-9]+'), ' ')
-              .replaceAll(RegExp(r'[^a-záàâãéêíóôõúç\s]'), ' ')
-              .split(RegExp(r'\s+'))
-              .where((w) => w.length >= 2)
-              .toList();
-
-          final descPalavras = (p.descricao ?? '')
-              .toLowerCase()
-              .replaceAll(RegExp(r'[0-9]+'), ' ')
-              .replaceAll(RegExp(r'[^a-záàâãéêíóôõúç\s]'), ' ')
-              .split(RegExp(r'\s+'))
-              .where((w) => w.length >= 2)
-              .toList();
-
-          return nomePalavras.any((palavra) => palavra.startsWith(buscaLower)) ||
-                  descPalavras.any((palavra) => palavra.startsWith(buscaLower));
-        }
-
-        return false;
+        return BuscaProdutos.pontuar(p, termosBusca, consultaNorm) > 0;
       }).toList();
 
       // Ordenação
@@ -1525,6 +1548,7 @@ class _ProdutosPageState extends State<ProdutosPage> {
     }
 
     final produtosFiltrados = _cacheFiltrados;
+    _produtosVisiveis = produtosFiltrados;
     final ehCelular = MediaQuery.sizeOf(context).width < 700;
 
     return AppTheme.appBackground(
@@ -1721,28 +1745,12 @@ class _ProdutosPageState extends State<ProdutosPage> {
                   : Focus(
                         autofocus: true,
                         onKeyEvent: (node, event) {
-                          if (event is KeyDownEvent) {
-                            final maxItems = _itensVisiveis > produtosFiltrados.length 
-                                ? produtosFiltrados.length 
-                                : _itensVisiveis;
-
+                          if (event is KeyDownEvent || event is KeyRepeatEvent) {
                             if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
-                              setState(() {
-                                if (_selectedIndex < produtosFiltrados.length - 1) {
-                                  _selectedIndex++;
-                                  // Lazy loading antecipado via teclado
-                                  if (_selectedIndex >= _itensVisiveis - 5) {
-                                    _itensVisiveis += _itensPorPagina;
-                                  }
-                                }
-                              });
-                              _scrollToSelectedIndex();
+                              _moverSelecao(1);
                               return KeyEventResult.handled;
                             } else if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
-                              setState(() {
-                                if (_selectedIndex > 0) _selectedIndex--;
-                              });
-                              _scrollToSelectedIndex();
+                              _moverSelecao(-1);
                               return KeyEventResult.handled;
                             } else if (event.logicalKey == LogicalKeyboardKey.enter || 
                                        event.logicalKey == LogicalKeyboardKey.numpadEnter) {
@@ -1780,13 +1788,18 @@ class _ProdutosPageState extends State<ProdutosPage> {
                                 : _itensVisiveis,
                         itemBuilder: (context, index) {
                           final produto = produtosFiltrados[index];
+                          final itemKey = _itemKeys.putIfAbsent(
+                              index, () => GlobalKey());
                           final estaEditando = _editandoId == produto.id;
                           final isSelected = _selectedIndex == index;
                           final estoqueBaixo = produto.estoque < 10;
                           final isDesativado = !produto.ativo;
   
                           if (estaEditando) {
-                            return _buildEdicaoRapida(produto);
+                            return KeyedSubtree(
+                              key: itemKey,
+                              child: _buildEdicaoRapida(produto),
+                            );
                           }
 
                           // No celular estes blocos descem para dentro do card,
@@ -1933,6 +1946,7 @@ class _ProdutosPageState extends State<ProdutosPage> {
                           );
 
                           return RepaintBoundary(
+                            key: itemKey,
                             child: Container(
                               margin: const EdgeInsets.only(bottom: 8),
                             decoration: BoxDecoration(
@@ -3013,13 +3027,15 @@ class _SeletorProdutoEtiquetaState extends State<_SeletorProdutoEtiqueta> {
   }
 
   List<Produto> get _filtrados {
-    final termo = _termo.trim().toLowerCase();
-    if (termo.isEmpty) return widget.produtos;
-    return widget.produtos.where((p) {
-      return p.nome.toLowerCase().contains(termo) ||
-          (p.codigo ?? '').toLowerCase().contains(termo) ||
-          (p.codigoBarras ?? '').toLowerCase().contains(termo);
-    }).toList();
+    if (_termo.trim().isEmpty) return widget.produtos;
+    // Mesma busca do PDV: várias palavras em qualquer ordem, sem acento e
+    // aceitando pedaço de palavra ("magnus cat" acha "MAGNUS GATOS ...").
+    final termos = BuscaProdutos.termos(_termo);
+    if (termos.isEmpty) return widget.produtos;
+    final consulta = BuscaProdutos.normalizar(_termo);
+    return widget.produtos
+        .where((p) => BuscaProdutos.pontuar(p, termos, consulta) > 0)
+        .toList();
   }
 
   /// Marcados na ordem da lista original, para a impressão sair previsível.

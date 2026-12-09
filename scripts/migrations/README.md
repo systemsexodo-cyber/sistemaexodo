@@ -37,6 +37,7 @@ fazem sentido na nuvem se auto-pulam no banco local, e vice-versa).
 | `021_codigos_ativacao.sql` | nuvem | Códigos de ativação por venda (uso único, um computador), opcionalmente presos a uma empresa |
 | `023_codigos_ativacao_maquina.sql` | nuvem | Vincula o código de ativação a um computador (`machine_id`): com `--maquina` no gerador, só aquela máquina o consome |
 | `024_fila_impressao.sql` | local + nuvem | Cria `fila_impressao`: vendas/pedidos feitos no celular (LAN ou 4G) e impressos automaticamente no PC do caixa |
+| `025_nfse_servico.sql` | local + nuvem | Adiciona `servicos_realizados.nfse` (jsonb): grava a NFS-e autorizada no serviço. Sem ela o upsert da nuvem é rejeitado e o serviço para de sincronizar |
 
 > A numeração 005–009 é a mesma das migrações originais do Supabase, para não
 > embaralhar o histórico. O baseline (`init_db.sql`) equivale à

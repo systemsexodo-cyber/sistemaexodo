@@ -65,7 +65,8 @@ class _AtivacaoLicencaPageState extends State<AtivacaoLicencaPage> {
       setState(() {
         _erro = true;
         _mensagem =
-            'Informe o código de ativação que acompanha a compra do sistema.';
+            'Informe o código de ativação (EXO-...) ou o código offline '
+            '(EXO-OFF-...) que o suporte enviou.';
       });
       return;
     }
@@ -117,8 +118,47 @@ class _AtivacaoLicencaPageState extends State<AtivacaoLicencaPage> {
     });
   }
 
-  Future<void> _renovar() =>
-      _executar(LicencaInstalacaoService.renovar);
+  /// Liberação pelo próprio computador: o cliente só toca no botão.
+  ///
+  /// A nuvem sabe de qual empresa é esta máquina e, com a mensalidade em dia,
+  /// renova a licença na hora. É a mesma chamada que o app refaz a cada boot
+  /// quando o vencimento se aproxima — a licença anda sozinha todo mês.
+  Future<void> _liberar() async {
+    await _executar(LicencaInstalacaoService.liberarPelaMaquina);
+  }
+
+  /// Pedido de liberação feito pelo próprio cliente.
+  ///
+  /// A nuvem renova na hora quando a mensalidade está em dia; se não, guarda o
+  /// pedido para o suporte liberar SOMENTE este computador. Tocar no botão de
+  /// novo consulta se a liberação já chegou e a aplica sozinho.
+  Future<void> _solicitarRenovacao() async {
+    if (_ocupado) return;
+    setState(() {
+      _ocupado = true;
+      _mensagem = '';
+      _erro = false;
+    });
+
+    final resposta = await LicencaInstalacaoService.solicitarRenovacao();
+    if (!mounted) return;
+
+    if (resposta.liberado) {
+      setState(() {
+        _ocupado = false;
+        _erro = false;
+        _mensagem = resposta.mensagem;
+      });
+      await widget.aoLiberar();
+      return;
+    }
+
+    setState(() {
+      _ocupado = false;
+      _erro = !resposta.ok;
+      _mensagem = resposta.mensagem;
+    });
+  }
 
   /// Contingência: aplica a licença de instalação assinada no painel local,
   /// sem falar com a nuvem. Valida assinatura, computador e vencimento antes
@@ -391,31 +431,59 @@ class _AtivacaoLicencaPageState extends State<AtivacaoLicencaPage> {
                 ],
                 const SizedBox(height: 20),
                 _cartaoMaquina(),
-                if (!_vencida) ...[
-                  const SizedBox(height: 14),
-                  TextField(
-                    controller: _codigoController,
-                    enabled: !_ocupado,
-                    textCapitalization: TextCapitalization.characters,
-                    style: const TextStyle(color: Colors.white, fontSize: 14),
-                    decoration: InputDecoration(
-                      labelText: 'Código de ativação',
-                      hintText: 'EXO-XXXX-XXXX-XXXX  ou  EXO-OFF-XXXXXX-XXXXXX',
-                      hintStyle: const TextStyle(color: Colors.white24),
-                      labelStyle: const TextStyle(color: Colors.white54),
-                      filled: true,
-                      fillColor: const Color(0xFF0E121A),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: Color(0xFF303746)),
-                      ),
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(10),
-                        borderSide: const BorderSide(color: Color(0xFF303746)),
-                      ),
-                    ),
+                const SizedBox(height: 14),
+                const SizedBox(height: 4),
+                const Text(
+                  'Com internet, toque em LIBERAR AGORA: a nuvem confere a mensalidade '
+                  'desta empresa e libera o computador na hora, sem código.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: Colors.white54,
+                    fontSize: 12,
+                    height: 1.4,
                   ),
-                ],
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Sem internet ou nuvem indisponível: use um código OFFLINE'
+                  ' (EXO-OFF-XXXXXX-XXXXXX) que o suporte envia',
+                  style: TextStyle(
+                    color: Colors.white38,
+                    fontSize: 10,
+                    height: 1.4,
+                  ),
+                ),
+                const SizedBox(height: 1),
+                const Text(
+                  '— válido até o vencimento da mensalidade',
+                  style: TextStyle(
+                    color: Colors.white38,
+                    fontSize: 10,
+                    height: 1.4,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'OU USE UM CÓDIGO (VENDA OU OFFLINE)',
+                  style: TextStyle(
+                    color: Colors.white38,
+                    fontSize: 10,
+                    fontWeight: FontWeight.bold,
+                    letterSpacing: 0.8,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _codigoController,
+                  enabled: !_ocupado,
+                  textCapitalization: TextCapitalization.characters,
+                  style: const TextStyle(color: Colors.white, fontSize: 14),
+                  onSubmitted: (_) => _ativar(),
+                  decoration: _decoracaoCampo(
+                    'Código de ativação',
+                    'EXO-XXXX-XXXX-XXXX  ou  EXO-OFF-XXXXXX-XXXXXX',
+                  ),
+                ),
                 if (_mensagem.isNotEmpty) ...[
                   const SizedBox(height: 16),
                   Container(
@@ -439,13 +507,11 @@ class _AtivacaoLicencaPageState extends State<AtivacaoLicencaPage> {
                   ),
                 ],
                 const SizedBox(height: 22),
-                if (!_relogioAlterado)
+                if (!_relogioAlterado) ...[
                   SizedBox(
                     width: double.infinity,
                     child: ElevatedButton.icon(
-                      onPressed: _ocupado
-                          ? null
-                          : (_vencida ? _renovar : _ativar),
+                      onPressed: _ocupado ? null : _liberar,
                       icon: _ocupado
                           ? const SizedBox(
                               width: 18,
@@ -455,13 +521,13 @@ class _AtivacaoLicencaPageState extends State<AtivacaoLicencaPage> {
                                 valueColor: AlwaysStoppedAnimation<Color>(Colors.black),
                               ),
                             )
-                          : Icon(_vencida ? Icons.autorenew : Icons.key_rounded),
+                          : const Icon(Icons.lock_open_rounded),
                       label: Text(
                         _ocupado
                             ? 'Falando com a nuvem...'
                             : _vencida
-                            ? 'RENOVAR LICENÇA'
-                            : 'ATIVAR ESTE COMPUTADOR',
+                            ? 'RENOVAR ONLINE'
+                            : 'LIBERAR AGORA',
                         style: const TextStyle(fontWeight: FontWeight.bold),
                       ),
                       style: ElevatedButton.styleFrom(
@@ -474,6 +540,54 @@ class _AtivacaoLicencaPageState extends State<AtivacaoLicencaPage> {
                       ),
                     ),
                   ),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: _ocupado ? null : _ativar,
+                      icon: const Icon(Icons.key_rounded, size: 18),
+                      label: Text(
+                        _vencida ? 'LIBERAR COM CÓDIGO' : 'ATIVAR COM CÓDIGO',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFFFF9800),
+                        side: const BorderSide(color: Color(0xFF5A4520)),
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: _ocupado ? null : _solicitarRenovacao,
+                      icon: const Icon(Icons.support_agent_rounded, size: 18),
+                      label: Text(
+                        _vencida
+                            ? 'SOLICITAR RENOVAÇÃO AO SUPORTE'
+                            : 'SOLICITAR LIBERAÇÃO AO SUPORTE',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFFFF9800),
+                        side: const BorderSide(color: Color(0xFF5A4520)),
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 6),
                 TextButton.icon(
                   onPressed: _ocupado ? null : _abrirLicencaOffline,
@@ -498,8 +612,10 @@ class _AtivacaoLicencaPageState extends State<AtivacaoLicencaPage> {
                 ),
                 const SizedBox(height: 8),
                 const Text(
-                  'A licença vale 30 dias e é renovada após o pagamento da '
-                  'mensalidade. Cada computador tem a sua.',
+                  'A licença termina no vencimento da mensalidade e o app a '
+                  'renova sozinho todo mês enquanto a mensalidade estiver paga. '
+                  'Sem internet, use o código EXO-OFF que o suporte envia ou a '
+                  'licença offline.',
                   textAlign: TextAlign.center,
                   style: TextStyle(color: Colors.white38, fontSize: 11, height: 1.4),
                 ),
@@ -508,6 +624,23 @@ class _AtivacaoLicencaPageState extends State<AtivacaoLicencaPage> {
           ),
         ),
       ),
+    );
+  }
+
+  InputDecoration _decoracaoCampo(String rotulo, String dica) {
+    OutlineInputBorder borda() => OutlineInputBorder(
+      borderRadius: BorderRadius.circular(10),
+      borderSide: const BorderSide(color: Color(0xFF303746)),
+    );
+    return InputDecoration(
+      labelText: rotulo,
+      hintText: dica,
+      hintStyle: const TextStyle(color: Colors.white24),
+      labelStyle: const TextStyle(color: Colors.white54),
+      filled: true,
+      fillColor: const Color(0xFF0E121A),
+      border: borda(),
+      enabledBorder: borda(),
     );
   }
 

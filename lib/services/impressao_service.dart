@@ -35,15 +35,15 @@ class ResultadoImpressao {
   });
 
   const ResultadoImpressao.ok({String? impressora})
-      : impresso = true,
-        naImpressoraPedida = true,
-        impressoraUsada = impressora,
-        aviso = null;
+    : impresso = true,
+      naImpressoraPedida = true,
+      impressoraUsada = impressora,
+      aviso = null;
 
   const ResultadoImpressao.falhou(String this.aviso)
-      : impresso = false,
-        naImpressoraPedida = false,
-        impressoraUsada = null;
+    : impresso = false,
+      naImpressoraPedida = false,
+      impressoraUsada = null;
 
   /// Se a via saiu ONDE DEVIA: na impressora pedida — ou na padrão do terminal,
   /// quando era isso que o setor pedia (`pediuPadraoDoTerminal`).
@@ -53,7 +53,7 @@ class ResultadoImpressao {
   @override
   String toString() => impresso
       ? 'ResultadoImpressao(saiu em ${impressoraUsada ?? '—'}'
-          '${naImpressoraPedida ? '' : ' (fallback)'})'
+            '${naImpressoraPedida ? '' : ' (fallback)'})'
       : 'ResultadoImpressao(falhou: $aviso)';
 }
 
@@ -65,9 +65,12 @@ class ImpressaoService {
   /// Imprime bytes de PDF.
   ///
   /// Ordem:
-  /// 1. Se `mostrarDialogoImpressora` = true OU se nenhuma impressora foi configurada ainda:
+  /// 1. Se a pré-visualização foi pedida (`forcarPreview` ou configurada na
+  ///    empresa) → abre a tela de preview. A escolha de impressora NÃO é feita
+  ///    aqui: pré-visualizar não imprime, então exigir uma impressora antes
+  ///    (e cancelar o preview quando o usuário fecha o diálogo) é errado.
+  /// 2. Se `mostrarDialogoImpressora` = true OU se nenhuma impressora foi configurada ainda:
   ///    Abre o diálogo visual de seleção para o usuário escolher a impressora e salvá-la como padrão.
-  /// 2. Se `mostrarPreviewImpressao` = true → abre a tela de preview.
   /// 3. Se `imprimirDireto` = true (padrão) → envia direto para a impressora padrão escolhida.
   /// 4. Fallback → diálogo nativo de impressão.
   static Future<void> imprimirPdf({
@@ -79,8 +82,26 @@ class ImpressaoService {
     bool forcarPreview = false,
   }) async {
     final config = empresa.configuracoes ?? {};
-    final bool mostrarPreview = forcarPreview || (config['mostrarPreviewImpressao'] == true);
-    final bool imprimirDireto = config['imprimirDireto'] != false; // padrão: true
+    final bool mostrarPreview =
+        forcarPreview || (config['mostrarPreviewImpressao'] == true);
+
+    // 1) Preview explícito (quando o usuário solicitou pré-visualizar).
+    // Feito antes de qualquer seleção de impressora: o preview não depende de
+    // impressora configurada e quem fecha a pré-visualização não deve ter a
+    // impressão cancelada por tabela.
+    if (mostrarPreview && context != null && context.mounted) {
+      await _showPdfPreview(
+        context,
+        bytes,
+        name,
+        empresa: empresa,
+        isTermico: termico,
+      );
+      return;
+    }
+
+    final bool imprimirDireto =
+        config['imprimirDireto'] != false; // padrão: true
     // 'Sempre perguntar a impressora' é individualizado por TERMINAL (local da máquina).
     // A preferência local tem prioridade; se não definida, usa a config da empresa (Portal).
     final bool semprePerguntarLocal = await _semprePerguntarLocal();
@@ -93,17 +114,18 @@ class ImpressaoService {
     // 3º Nome de impressora térmica genérico
     final String? ultimaSalva = await _ultimaImpressora(empresaId: empresa.id);
     final String? sel = (config['impressoraSelecionada'] as String?)?.trim();
-    final String? termica = (config['impressoraTermicaNome'] as String?)?.trim();
+    final String? termica = (config['impressoraTermicaNome'] as String?)
+        ?.trim();
 
     String? nomeConfigurado = (ultimaSalva != null && ultimaSalva.isNotEmpty)
         ? ultimaSalva
-        : ((sel != null && sel.isNotEmpty)
-            ? sel
-            : termica);
+        : ((sel != null && sel.isNotEmpty) ? sel : termica);
 
     // Se 'mostrarDialogoImpressora' estiver ativo OU se nenhuma impressora padrão tiver sido definida:
-    final bool semImpressoraSalva = (nomeConfigurado == null || nomeConfigurado.isEmpty);
-    final bool deveExibirDialogo = (mostrarDialogoImpressora || semImpressoraSalva) &&
+    final bool semImpressoraSalva =
+        (nomeConfigurado == null || nomeConfigurado.isEmpty);
+    final bool deveExibirDialogo =
+        (mostrarDialogoImpressora || semImpressoraSalva) &&
         !kIsWeb &&
         context != null &&
         context.mounted;
@@ -132,16 +154,13 @@ class ImpressaoService {
           )
         : PdfPageFormat.a4;
 
-    // 1) Preview explícito (quando o usuário solicitou pré-visualizar)
-    if (mostrarPreview && context != null && context.mounted) {
-      await _showPdfPreview(context, bytes, name, empresa: empresa, isTermico: termico);
-      return;
-    }
-
     // 2) Impressão direta (desktop Windows / macOS / Linux)
     if (imprimirDireto && !kIsWeb) {
       try {
-        final printer = await _resolverImpressora(nomeConfigurado, empresaId: empresa.id);
+        final printer = await _resolverImpressora(
+          nomeConfigurado,
+          empresaId: empresa.id,
+        );
         if (printer != null) {
           debugPrint('[Impressao] Impressão Direta → ${printer.name}');
           final ok = await Printing.directPrintPdf(
@@ -153,12 +172,18 @@ class ImpressaoService {
             dynamicLayout: false,
           );
           if (ok) return;
-          debugPrint('[Impressao] directPrint retornou false, tentando fallback');
+          debugPrint(
+            '[Impressao] directPrint retornou false, tentando fallback',
+          );
         } else {
-          debugPrint('[Impressao] Nenhuma impressora resolvida (config: $nomeConfigurado)');
+          debugPrint(
+            '[Impressao] Nenhuma impressora resolvida (config: $nomeConfigurado)',
+          );
         }
       } catch (e) {
-        debugPrint('[Impressao] Falha na impressão direta: $e — acionando fallback');
+        debugPrint(
+          '[Impressao] Falha na impressão direta: $e — acionando fallback',
+        );
       }
     }
 
@@ -240,7 +265,7 @@ class ImpressaoService {
             aviso: naPedida
                 ? null
                 : 'Impressora "$nomeImpressora" não encontrada — a via saiu em '
-                    '"${printer.name}"',
+                      '"${printer.name}"',
           );
         }
         aviso = 'A impressora "${printer.name}" não confirmou a impressão';
@@ -248,7 +273,9 @@ class ImpressaoService {
         aviso = 'Nenhuma impressora instalada/disponível neste terminal';
       }
     } catch (e) {
-      debugPrint('[Impressao] Falha na impressão em "$nomeImpressora": $e — fallback');
+      debugPrint(
+        '[Impressao] Falha na impressão em "$nomeImpressora": $e — fallback',
+      );
       aviso = 'Falha ao imprimir em "$nomeImpressora": $e';
     }
 
@@ -290,10 +317,14 @@ class ImpressaoService {
   ///
   /// Útil para o caixa confirmar, direto do PDV, que a impressora selecionada
   /// está funcionando sem precisar emitir um documento real.
-  static Future<bool> testarImpressora(String nomeImpressora, {Empresa? empresa}) async {
+  static Future<bool> testarImpressora(
+    String nomeImpressora, {
+    Empresa? empresa,
+  }) async {
     try {
       final agora = DateTime.now();
-      final dataHora = '${agora.day.toString().padLeft(2, '0')}/${agora.month.toString().padLeft(2, '0')}/${agora.year} '
+      final dataHora =
+          '${agora.day.toString().padLeft(2, '0')}/${agora.month.toString().padLeft(2, '0')}/${agora.year} '
           '${agora.hour.toString().padLeft(2, '0')}:${agora.minute.toString().padLeft(2, '0')}';
 
       final format = const PdfPageFormat(
@@ -313,15 +344,27 @@ class ImpressaoService {
               pw.Center(
                 child: pw.Text(
                   'TESTE DE IMPRESSÃO',
-                  style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 16),
+                  style: pw.TextStyle(
+                    fontWeight: pw.FontWeight.bold,
+                    fontSize: 16,
+                  ),
                 ),
               ),
               pw.SizedBox(height: 6),
               pw.Divider(),
               pw.SizedBox(height: 6),
-              pw.Text('Impressora: $nomeImpressora', style: const pw.TextStyle(fontSize: 11)),
-              pw.Text('Empresa: ${empresa?.nomeFantasia ?? empresa?.razaoSocial ?? '-'}', style: const pw.TextStyle(fontSize: 11)),
-              pw.Text('Data/Hora: $dataHora', style: const pw.TextStyle(fontSize: 11)),
+              pw.Text(
+                'Impressora: $nomeImpressora',
+                style: const pw.TextStyle(fontSize: 11),
+              ),
+              pw.Text(
+                'Empresa: ${empresa?.nomeFantasia ?? empresa?.razaoSocial ?? '-'}',
+                style: const pw.TextStyle(fontSize: 11),
+              ),
+              pw.Text(
+                'Data/Hora: $dataHora',
+                style: const pw.TextStyle(fontSize: 11),
+              ),
               pw.SizedBox(height: 12),
               pw.Center(
                 child: pw.Text(
@@ -337,7 +380,10 @@ class ImpressaoService {
 
       final bytes = await doc.save();
 
-      final printer = await _resolverImpressora(nomeImpressora, empresaId: empresa?.id);
+      final printer = await _resolverImpressora(
+        nomeImpressora,
+        empresaId: empresa?.id,
+      );
       if (printer != null) {
         final ok = await Printing.directPrintPdf(
           printer: printer,
@@ -403,7 +449,8 @@ class ImpressaoService {
     final impressoras = await listarImpressoras();
     if (!context.mounted) return null;
 
-    final String? salva = impressoraAtual ??
+    final String? salva =
+        impressoraAtual ??
         await _ultimaImpressora(empresaId: empresa?.id) ??
         (empresa?.configuracoes?['impressoraSelecionada'] as String?) ??
         (empresa?.configuracoes?['impressoraTermicaNome'] as String?);
@@ -414,17 +461,24 @@ class ImpressaoService {
         (p) => p.name.toLowerCase() == salva.toLowerCase(),
         orElse: () => impressoras.firstWhere(
           (p) => p.name.toLowerCase().contains(salva.toLowerCase()),
-          orElse: () => impressoras.firstWhere((p) => p.isDefault, orElse: () => impressoras.first),
+          orElse: () => impressoras.firstWhere(
+            (p) => p.isDefault,
+            orElse: () => impressoras.first,
+          ),
         ),
       );
     } else if (impressoras.isNotEmpty) {
-      selecionada = impressoras.firstWhere((p) => p.isDefault, orElse: () => impressoras.first);
+      selecionada = impressoras.firstWhere(
+        (p) => p.isDefault,
+        orElse: () => impressoras.first,
+      );
     }
 
     // Preferência local do terminal tem prioridade sobre a config da empresa
     final bool semprePerguntarLocal = await _semprePerguntarLocal();
     final bool semprePerguntar =
-        semprePerguntarLocal || empresa?.configuracoes?['mostrarDialogoImpressora'] == true;
+        semprePerguntarLocal ||
+        empresa?.configuracoes?['mostrarDialogoImpressora'] == true;
 
     return await showDialog<String>(
       context: context,
@@ -451,7 +505,8 @@ class ImpressaoService {
 
   /// Chave local de 'sempre perguntar a impressora ao imprimir' (por terminal).
   /// Guardada na máquina local para não alterar a config compartilhada da empresa.
-  static const _chaveTerminalSemprePerguntar = 'terminal_sempre_perguntar_impressora';
+  static const _chaveTerminalSemprePerguntar =
+      'terminal_sempre_perguntar_impressora';
 
   /// Salva a preferência 'sempre perguntar' local deste terminal.
   static Future<void> salvarSemprePerguntar(bool valor) async {
@@ -475,7 +530,10 @@ class ImpressaoService {
   }
 
   /// Salva a última impressora escolhida pelo usuário (local, por terminal).
-  static Future<void> salvarUltimaImpressora(String nome, {String? empresaId}) async {
+  static Future<void> salvarUltimaImpressora(
+    String nome, {
+    String? empresaId,
+  }) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       // 1º: preferência LOCAL do terminal — tem prioridade máxima na impressão
@@ -509,7 +567,9 @@ class ImpressaoService {
       if (terminal != null && terminal.isNotEmpty) return terminal;
       // 2º: preferência por empresa (legado)
       if (empresaId != null && empresaId.isNotEmpty) {
-        final especifica = prefs.getString('ultima_impressora_escolhida_$empresaId');
+        final especifica = prefs.getString(
+          'ultima_impressora_escolhida_$empresaId',
+        );
         if (especifica != null && especifica.isNotEmpty) return especifica;
       }
       // 3º: preferência global (legado)
@@ -521,7 +581,10 @@ class ImpressaoService {
   }
 
   /// Resolve impressora: última escolhida → nome configurado → default → primeira disponível.
-  static Future<Printer?> _resolverImpressora(String? nomeConfigurado, {String? empresaId}) async {
+  static Future<Printer?> _resolverImpressora(
+    String? nomeConfigurado, {
+    String? empresaId,
+  }) async {
     final printers = await listarImpressoras();
     if (printers.isEmpty) return null;
 
@@ -623,25 +686,37 @@ class ImpressaoService {
                       final escolhida = await exibirDialogoSelecaoImpressora(
                         context,
                         empresa: empresa,
-                        somenteLocal: true, // troca feita na hora da impressão é local do terminal
+                        somenteLocal:
+                            true, // troca feita na hora da impressão é local do terminal
                       );
                       if (escolhida != null && context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
                           SnackBar(
-                            content: Text('Impressora padrão alterada para: $escolhida'),
+                            content: Text(
+                              'Impressora padrão alterada para: $escolhida',
+                            ),
                             backgroundColor: Colors.green,
                           ),
                         );
                       }
                     },
-                    icon: const Icon(Icons.settings_suggest, color: Colors.amberAccent),
-                    label: const Text('Trocar Impressora', style: TextStyle(color: Colors.amberAccent)),
+                    icon: const Icon(
+                      Icons.settings_suggest,
+                      color: Colors.amberAccent,
+                    ),
+                    label: const Text(
+                      'Trocar Impressora',
+                      style: TextStyle(color: Colors.amberAccent),
+                    ),
                   ),
                   const SizedBox(width: 8),
                   TextButton.icon(
                     onPressed: () => Navigator.pop(context),
                     icon: const Icon(Icons.check, color: Colors.white70),
-                    label: const Text('Fechar', style: TextStyle(color: Colors.white70)),
+                    label: const Text(
+                      'Fechar',
+                      style: TextStyle(color: Colors.white70),
+                    ),
                   ),
                 ],
               ),
@@ -679,7 +754,8 @@ class _DialogoSelecaoImpressoraWidget extends StatefulWidget {
   final bool salvarComoPadraoInicial;
   final bool semprePerguntarInicial;
   final Empresa? empresa;
-  final bool somenteLocal; // true quando chamado do PDV (não altera config da empresa)
+  final bool
+  somenteLocal; // true quando chamado do PDV (não altera config da empresa)
 
   const _DialogoSelecaoImpressoraWidget({
     Key? key,
@@ -692,10 +768,12 @@ class _DialogoSelecaoImpressoraWidget extends StatefulWidget {
   }) : super(key: key);
 
   @override
-  State<_DialogoSelecaoImpressoraWidget> createState() => _DialogoSelecaoImpressoraWidgetState();
+  State<_DialogoSelecaoImpressoraWidget> createState() =>
+      _DialogoSelecaoImpressoraWidgetState();
 }
 
-class _DialogoSelecaoImpressoraWidgetState extends State<_DialogoSelecaoImpressoraWidget> {
+class _DialogoSelecaoImpressoraWidgetState
+    extends State<_DialogoSelecaoImpressoraWidget> {
   late Printer? _impressoraSelecionada;
   late bool _salvarComoPadrao;
   late bool _semprePerguntar;
@@ -710,7 +788,8 @@ class _DialogoSelecaoImpressoraWidgetState extends State<_DialogoSelecaoImpresso
   void initState() {
     super.initState();
     _listaImpressoras = List.from(widget.impressoras);
-    _impressoraSelecionada = widget.selecionadaInicial ??
+    _impressoraSelecionada =
+        widget.selecionadaInicial ??
         (_listaImpressoras.isNotEmpty ? _listaImpressoras.first : null);
     _salvarComoPadrao = widget.salvarComoPadraoInicial;
     _semprePerguntar = widget.semprePerguntarInicial;
@@ -743,7 +822,8 @@ class _DialogoSelecaoImpressoraWidgetState extends State<_DialogoSelecaoImpresso
     // 'Sempre perguntar' também é individualizado por terminal.
     await ImpressaoService.salvarSemprePerguntar(_semprePerguntar);
     if (!widget.somenteLocal && widget.empresa?.configuracoes != null) {
-      widget.empresa!.configuracoes!['mostrarDialogoImpressora'] = _semprePerguntar;
+      widget.empresa!.configuracoes!['mostrarDialogoImpressora'] =
+          _semprePerguntar;
     }
     if (mounted) {
       Navigator.pop(context, nome);
@@ -768,7 +848,9 @@ class _DialogoSelecaoImpressoraWidgetState extends State<_DialogoSelecaoImpresso
     setState(() {
       _listaImpressoras = novas;
       if (_listaImpressoras.isNotEmpty) {
-        final existe = _listaImpressoras.any((p) => p.name == _impressoraSelecionada?.name);
+        final existe = _listaImpressoras.any(
+          (p) => p.name == _impressoraSelecionada?.name,
+        );
         if (!existe) {
           _impressoraSelecionada = _listaImpressoras.firstWhere(
             (p) => p.isDefault,
@@ -787,255 +869,320 @@ class _DialogoSelecaoImpressoraWidgetState extends State<_DialogoSelecaoImpresso
     return Focus(
       onKeyEvent: _aoTeclar,
       child: Dialog(
-      backgroundColor: const Color(0xFF1E1E2E),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-      child: Container(
-        constraints: const BoxConstraints(maxWidth: 500),
-        padding: const EdgeInsets.all(24),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // Cabeçalho
-            Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: Colors.blueAccent.withOpacity(0.2),
-                    shape: BoxShape.circle,
+        backgroundColor: const Color(0xFF1E1E2E),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 500),
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Cabeçalho
+              Row(
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: Colors.blueAccent.withOpacity(0.2),
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(
+                      Icons.print_rounded,
+                      color: Colors.blueAccent,
+                      size: 28,
+                    ),
                   ),
-                  child: const Icon(Icons.print_rounded, color: Colors.blueAccent, size: 28),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: const [
-                      Text(
-                        'Selecionar Impressora Padrão',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 18,
-                          fontWeight: FontWeight.bold,
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: const [
+                        Text(
+                          'Selecionar Impressora Padrão',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 18,
+                            fontWeight: FontWeight.bold,
+                          ),
                         ),
+                        SizedBox(height: 2),
+                        Text(
+                          'Escolha a impressora desejada e altere quando quiser',
+                          style: TextStyle(color: Colors.white60, fontSize: 12),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.refresh, color: Colors.white70),
+                    tooltip: 'Atualizar impressoras do Windows',
+                    onPressed: _recarregarImpressoras,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              const Divider(color: Colors.white12, height: 1),
+              const SizedBox(height: 16),
+
+              // Dropdown de seleção de impressoras
+              const Text(
+                'Impressora:',
+                style: TextStyle(
+                  color: Colors.white70,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              const SizedBox(height: 8),
+
+              if (_carregando)
+                const Padding(
+                  padding: EdgeInsets.all(16.0),
+                  child: Center(
+                    child: CircularProgressIndicator(color: Colors.blueAccent),
+                  ),
+                )
+              else if (_listaImpressoras.isEmpty)
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.redAccent.withOpacity(0.1),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: Colors.redAccent.withOpacity(0.3),
+                    ),
+                  ),
+                  child: const Row(
+                    children: [
+                      Icon(
+                        Icons.warning_amber_rounded,
+                        color: Colors.redAccent,
                       ),
-                      SizedBox(height: 2),
-                      Text(
-                        'Escolha a impressora desejada e altere quando quiser',
-                        style: TextStyle(color: Colors.white60, fontSize: 12),
+                      SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Nenhuma impressora instalada foi encontrada no Windows.',
+                          style: TextStyle(color: Colors.white70, fontSize: 12),
+                        ),
                       ),
                     ],
                   ),
+                )
+              else
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withOpacity(0.06),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: Colors.white12),
+                  ),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<Printer>(
+                      value: _listaImpressoras.contains(_impressoraSelecionada)
+                          ? _impressoraSelecionada
+                          : _listaImpressoras.first,
+                      isExpanded: true,
+                      dropdownColor: const Color(0xFF2A2D3E),
+                      icon: const Icon(
+                        Icons.keyboard_arrow_down,
+                        color: Colors.blueAccent,
+                      ),
+                      items: _listaImpressoras.map((printer) {
+                        final isCurrentSelected =
+                            widget.selecionadaInicial?.name == printer.name;
+                        final isWinDefault = printer.isDefault;
+                        return DropdownMenuItem<Printer>(
+                          value: printer,
+                          child: Row(
+                            children: [
+                              Icon(
+                                Icons.print,
+                                size: 18,
+                                color: isCurrentSelected
+                                    ? Colors.greenAccent
+                                    : Colors.white70,
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  printer.name,
+                                  style: TextStyle(
+                                    color: isCurrentSelected
+                                        ? Colors.greenAccent
+                                        : Colors.white,
+                                    fontWeight: isCurrentSelected
+                                        ? FontWeight.bold
+                                        : FontWeight.normal,
+                                    fontSize: 14,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              if (isCurrentSelected) ...[
+                                const SizedBox(width: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.greenAccent.withOpacity(0.2),
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: const Text(
+                                    'Padrão Atual',
+                                    style: TextStyle(
+                                      color: Colors.greenAccent,
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ),
+                              ] else if (isWinDefault) ...[
+                                const SizedBox(width: 6),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 2,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.blueAccent.withOpacity(0.2),
+                                    borderRadius: BorderRadius.circular(4),
+                                  ),
+                                  child: const Text(
+                                    'Windows',
+                                    style: TextStyle(
+                                      color: Colors.blueAccent,
+                                      fontSize: 10,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        );
+                      }).toList(),
+                      onChanged: (novo) {
+                        if (novo != null) {
+                          setState(() => _impressoraSelecionada = novo);
+                        }
+                      },
+                    ),
+                  ),
                 ),
-                IconButton(
-                  icon: const Icon(Icons.refresh, color: Colors.white70),
-                  tooltip: 'Atualizar impressoras do Windows',
-                  onPressed: _recarregarImpressoras,
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-            const Divider(color: Colors.white12, height: 1),
-            const SizedBox(height: 16),
 
-            // Dropdown de seleção de impressoras
-            const Text(
-              'Impressora:',
-              style: TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.w600),
-            ),
-            const SizedBox(height: 8),
+              const SizedBox(height: 16),
 
-            if (_carregando)
-              const Padding(
-                padding: EdgeInsets.all(16.0),
-                child: Center(child: CircularProgressIndicator(color: Colors.blueAccent)),
-              )
-            else if (_listaImpressoras.isEmpty)
+              // Opção 1: Salvar como impressora padrão
               Container(
-                padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(
-                  color: Colors.redAccent.withOpacity(0.1),
-                  borderRadius: BorderRadius.circular(8),
-                  border: Border.all(color: Colors.redAccent.withOpacity(0.3)),
+                  color: Colors.white.withOpacity(0.03),
+                  borderRadius: BorderRadius.circular(10),
                 ),
-                child: const Row(
-                  children: [
-                    Icon(Icons.warning_amber_rounded, color: Colors.redAccent),
-                    SizedBox(width: 10),
-                    Expanded(
-                      child: Text(
-                        'Nenhuma impressora instalada foi encontrada no Windows.',
-                        style: TextStyle(color: Colors.white70, fontSize: 12),
+                child: CheckboxListTile(
+                  title: const Text(
+                    'Salvar como impressora padrão',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: const Text(
+                    'Guarda a escolha para não precisar configurar sempre',
+                    style: TextStyle(color: Colors.white54, fontSize: 11),
+                  ),
+                  value: _salvarComoPadrao,
+                  activeColor: Colors.blueAccent,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 0,
+                  ),
+                  dense: true,
+                  onChanged: (val) =>
+                      setState(() => _salvarComoPadrao = val ?? true),
+                ),
+              ),
+              const SizedBox(height: 8),
+
+              // Opção 2: Sempre perguntar ao imprimir
+              Container(
+                decoration: BoxDecoration(
+                  color: Colors.white.withOpacity(0.03),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: CheckboxListTile(
+                  title: const Text(
+                    'Sempre perguntar ao imprimir',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: const Text(
+                    'Exibe esta janela em cada impressão para você confirmar ou trocar a impressora',
+                    style: TextStyle(color: Colors.white54, fontSize: 11),
+                  ),
+                  value: _semprePerguntar,
+                  activeColor: Colors.blueAccent,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 0,
+                  ),
+                  dense: true,
+                  onChanged: (val) =>
+                      setState(() => _semprePerguntar = val ?? false),
+                ),
+              ),
+
+              const SizedBox(height: 24),
+
+              // Botões de Ação
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context, null),
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white60,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 12,
                       ),
                     ),
-                  ],
-                ),
-              )
-            else
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-                decoration: BoxDecoration(
-                  color: Colors.white.withOpacity(0.06),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: Colors.white12),
-                ),
-                child: DropdownButtonHideUnderline(
-                  child: DropdownButton<Printer>(
-                    value: _listaImpressoras.contains(_impressoraSelecionada)
-                        ? _impressoraSelecionada
-                        : _listaImpressoras.first,
-                    isExpanded: true,
-                    dropdownColor: const Color(0xFF2A2D3E),
-                    icon: const Icon(Icons.keyboard_arrow_down, color: Colors.blueAccent),
-                    items: _listaImpressoras.map((printer) {
-                      final isCurrentSelected = widget.selecionadaInicial?.name == printer.name;
-                      final isWinDefault = printer.isDefault;
-                      return DropdownMenuItem<Printer>(
-                        value: printer,
-                        child: Row(
-                          children: [
-                            Icon(
-                              Icons.print,
-                              size: 18,
-                              color: isCurrentSelected ? Colors.greenAccent : Colors.white70,
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Text(
-                                printer.name,
-                                style: TextStyle(
-                                  color: isCurrentSelected ? Colors.greenAccent : Colors.white,
-                                  fontWeight: isCurrentSelected ? FontWeight.bold : FontWeight.normal,
-                                  fontSize: 14,
-                                ),
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                            if (isCurrentSelected) ...[
-                              const SizedBox(width: 6),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                decoration: BoxDecoration(
-                                  color: Colors.greenAccent.withOpacity(0.2),
-                                  borderRadius: BorderRadius.circular(4),
-                                ),
-                                child: const Text(
-                                  'Padrão Atual',
-                                  style: TextStyle(color: Colors.greenAccent, fontSize: 10, fontWeight: FontWeight.bold),
-                                ),
-                              ),
-                            ] else if (isWinDefault) ...[
-                              const SizedBox(width: 6),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                                decoration: BoxDecoration(
-                                  color: Colors.blueAccent.withOpacity(0.2),
-                                  borderRadius: BorderRadius.circular(4),
-                                ),
-                                child: const Text(
-                                  'Windows',
-                                  style: TextStyle(color: Colors.blueAccent, fontSize: 10),
-                                ),
-                              ),
-                            ],
-                          ],
-                        ),
-                      );
-                    }).toList(),
-                    onChanged: (novo) {
-                      if (novo != null) {
-                        setState(() => _impressoraSelecionada = novo);
-                      }
-                    },
+                    child: const Text('Cancelar'),
                   ),
-                ),
-              ),
-
-            const SizedBox(height: 16),
-
-            // Opção 1: Salvar como impressora padrão
-            Container(
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.03),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: CheckboxListTile(
-                title: const Text(
-                  'Salvar como impressora padrão',
-                  style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
-                ),
-                subtitle: const Text(
-                  'Guarda a escolha para não precisar configurar sempre',
-                  style: TextStyle(color: Colors.white54, fontSize: 11),
-                ),
-                value: _salvarComoPadrao,
-                activeColor: Colors.blueAccent,
-                contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
-                dense: true,
-                onChanged: (val) => setState(() => _salvarComoPadrao = val ?? true),
-              ),
-            ),
-            const SizedBox(height: 8),
-
-            // Opção 2: Sempre perguntar ao imprimir
-            Container(
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.03),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: CheckboxListTile(
-                title: const Text(
-                  'Sempre perguntar ao imprimir',
-                  style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w600),
-                ),
-                subtitle: const Text(
-                  'Exibe esta janela em cada impressão para você confirmar ou trocar a impressora',
-                  style: TextStyle(color: Colors.white54, fontSize: 11),
-                ),
-                value: _semprePerguntar,
-                activeColor: Colors.blueAccent,
-                contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 0),
-                dense: true,
-                onChanged: (val) => setState(() => _semprePerguntar = val ?? false),
-              ),
-            ),
-
-            const SizedBox(height: 24),
-
-            // Botões de Ação
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                TextButton(
-                  onPressed: () => Navigator.pop(context, null),
-                  style: TextButton.styleFrom(
-                    foregroundColor: Colors.white60,
-                    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                  const SizedBox(width: 12),
+                  ElevatedButton.icon(
+                    focusNode: _imprimirNode,
+                    autofocus: true,
+                    onPressed: _impressoraSelecionada == null
+                        ? null
+                        : _confirmarImpressao,
+                    icon: const Icon(Icons.print, size: 18),
+                    label: const Text('Imprimir'),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.blueAccent,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                        vertical: 12,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                    ),
                   ),
-                  child: const Text('Cancelar'),
-                ),
-                const SizedBox(width: 12),
-                ElevatedButton.icon(
-                  focusNode: _imprimirNode,
-                  autofocus: true,
-                  onPressed: _impressoraSelecionada == null
-                      ? null
-                      : _confirmarImpressao,
-                  icon: const Icon(Icons.print, size: 18),
-                  label: const Text('Imprimir'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.blueAccent,
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                  ),
-                ),
-              ],
-            ),
-          ],
+                ],
+              ),
+            ],
+          ),
         ),
-      ),
       ),
     );
   }

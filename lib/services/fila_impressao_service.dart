@@ -9,10 +9,13 @@ import 'package:uuid/uuid.dart';
 import 'env_config.dart';
 
 import '../models/empresa.dart';
+import '../models/mesa_comanda.dart';
 import '../models/venda_balcao.dart';
 import '../models/pedido.dart';
 import '../models/ticket_producao.dart';
 import 'database_service.dart';
+import 'impressao_service.dart';
+import 'mesa_comanda_pdf_service.dart';
 import 'venda_pdf_service.dart';
 import 'pedido_pdf_service.dart';
 import 'producao_pdf_service.dart';
@@ -126,6 +129,58 @@ class FilaImpressaoService {
       return true;
     } catch (e) {
       debugPrint('>>> [FilaImpressao] ⚠️ Falha ao enfileirar via de produção: $e');
+      return false;
+    }
+  }
+
+  /// Enfileira a CONTA de uma mesa/comanda para sair na impressora do Caixa.
+  ///
+  /// O garçom fecha a conta pelo celular, mas a impressora térmica está no PC
+  /// do caixa. A conta vai com a mesa e as comandas vinculadas (para o PC
+  /// regerar o PDF térmico exatamente como se tivesse sido pedido nele).
+  static Future<bool> enfileirarMesaContaParaImpressao({
+    required MesaComanda mesa,
+    required String empresaId,
+    List<MesaComanda>? comandasVinculadas,
+    String destino = 'caixa',
+  }) async {
+    try {
+      final db = DatabaseService();
+      final id = const Uuid().v4();
+      final dadosJson = jsonEncode({
+        'mesa': mesa.toMap(),
+        'comandas_vinculadas':
+            (comandasVinculadas ?? const <MesaComanda>[])
+                .map((c) => c.toMap())
+                .toList(),
+      });
+
+      await db.connection.then((conn) async {
+        await conn.execute(
+          r'''
+          INSERT INTO fila_impressao (
+            id, empresa_id, tipo, documento_id, numero, conteudo_json, impressora_destino, status, criado_em
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6::jsonb, $7, 'pendente', NOW()
+          )
+          ''',
+          parameters: [
+            id,
+            empresaId,
+            'mesa_conta',
+            mesa.id,
+            mesa.numero,
+            dadosJson,
+            destino,
+          ],
+        );
+      });
+
+      debugPrint('>>> [FilaImpressao] ✅ Conta da mesa/comanda '
+          '${mesa.numero} enfileirada para o Caixa ($destino).');
+      return true;
+    } catch (e) {
+      debugPrint('>>> [FilaImpressao] ⚠️ Falha ao enfileirar conta no banco: $e');
       return false;
     }
   }
@@ -252,6 +307,36 @@ class FilaImpressaoService {
           await PedidoPDFService.imprimirPedidoSilenciosoTermico(
             pedido: pedido,
             empresa: empresa,
+          );
+          impressoComSucesso = true;
+        } else if (tipo == 'mesa_conta') {
+          // Conta fechada no celular: o PC do caixa gera o mesmo PDF térmico
+          // (80mm) e manda direto para a impressora configurada dele.
+          final mesaRaw = conteudo['mesa'];
+          if (mesaRaw is! Map) {
+            throw Exception('Conteúdo da conta inválido');
+          }
+          final mesa =
+              MesaComanda.fromMap(Map<String, dynamic>.from(mesaRaw));
+          final vinculadasRaw = conteudo['comandas_vinculadas'];
+          final vinculadas = vinculadasRaw is List
+              ? vinculadasRaw
+                  .whereType<Map>()
+                  .map((c) => MesaComanda.fromMap(Map<String, dynamic>.from(c)))
+                  .toList()
+              : <MesaComanda>[];
+
+          final pdfBytes = await MesaComandaPdfService.gerarPDFTermico(
+            mesaComanda: mesa,
+            empresa: empresa,
+            comandasVinculadas: vinculadas.isEmpty ? null : vinculadas,
+          );
+          await ImpressaoService.imprimirPdf(
+            bytes: pdfBytes,
+            empresa: empresa,
+            name: 'Conta_${mesa.numero}',
+            termico: true,
+            forcarPreview: false,
           );
           impressoComSucesso = true;
         } else if (tipo == 'producao') {

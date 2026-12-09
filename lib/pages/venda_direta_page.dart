@@ -380,6 +380,9 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
   List<PagamentoPedido> _pagamentosSalvos =
       []; // Pagamentos do pedido sendo editado
   double _descontoTotal = 0.0; // Desconto total da venda (R$)
+  // Sessão de "Dividir Conta": acumula o que já foi recebido enquanto o
+  // operador continua dividindo o restante do carrinho em novas partes.
+  double _dividirTotalRecebido = 0.0;
   String? _observacoesVenda; // Observações da venda
   String? _cpfNfce; // CPF/CNPJ para a NFC-e (consumidor não identificado)
   String? _nomeNfce; // Nome para a NFC-e (consumidor não identificado)
@@ -420,6 +423,7 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
   bool _isDelivery = false;
   EnderecoCliente? _enderecoEntrega;
   double _taxaEntrega = 0.0;
+
   /// Taxa de bairro marcada no diálogo de entrega (id de "taxa:" ou "zona:").
   String? _taxaBairroSelecionada;
   String? _motoristaId;
@@ -464,6 +468,7 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
   static const String _keyAlertarLimiteGaveta = 'exodo_alertar_limite_gaveta';
   static const String _keyLimiteGavetaValor = 'exodo_limite_gaveta_valor';
   static const String _keyLimiteValorVenda = 'exodo_limite_valor_venda';
+  static const String _keyLimiteEmissaoNfce = 'exodo_limite_emissao_nfce';
   bool _somHabilitado = true;
   bool _somAdicionarHabilitado = true;
   bool _somRemoverHabilitado = true;
@@ -475,6 +480,10 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
   // Limite de AVISO do valor total da venda (0 = desativado). Apenas avisa,
   // não bloqueia a finalização — evita erro de digitação de valor alto.
   double _limiteValorVenda = 0.0;
+  // Valor MÁXIMO que pode ser emitido em cupom fiscal (NFC-e). Diferente do
+  // aviso acima: aqui a emissão é BLOQUEADA acima do limite (0 = desativado),
+  // para um valor lançado errado não virar nota/imposto para o cliente.
+  double _limiteEmissaoNfce = 0.0;
   // Evita dois avisos de limite abertos ao mesmo tempo (duplo F9/F10).
   bool _avisandoLimiteVenda = false;
   bool _mostrarBarraLegenda =
@@ -663,6 +672,27 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
           }
         }
       });
+      _storage.carregar(_chavePDV(_keyLimiteEmissaoNfce)).then((value) {
+        if (value != null) {
+          final valDouble = double.tryParse(value.toString());
+          if (valDouble != null) {
+            setState(() {
+              _limiteEmissaoNfce = valDouble;
+            });
+            return;
+          }
+        }
+        // Sem valor local: usa a configuração da empresa (vale p/ todos os terminais)
+        final cfgEmpresa = empresa?.configuracoes?['limiteEmissaoNfceValor'];
+        if (cfgEmpresa != null) {
+          final valDouble = double.tryParse(cfgEmpresa.toString());
+          if (valDouble != null) {
+            setState(() {
+              _limiteEmissaoNfce = valDouble;
+            });
+          }
+        }
+      });
       // Carregar config local de comandas/mesa/cozinha
       _storage.carregar(_chavePDV('habilitarMesasComandas')).then((value) {
         if (value != null) {
@@ -698,11 +728,14 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
       // Carregar itens da mesa/comanda
       _mesaComandaVinculada = widget.mesaComanda;
       _carrinho.clear();
-      // Filtrar apenas itens que ainda não foram pagos e não foram cancelados
+      // Filtrar apenas itens que ainda têm quantidade pendente e não foram
+      // cancelados. Usar `quantidadePendente` (e não `quantidade`) evita
+      // cobrar de novo o que já foi recebido em uma divisão anterior.
       final itensPendentes = widget.mesaComanda!.itens
           .where(
             (i) =>
                 i.status != StatusItem.cancelado &&
+                i.quantidadePendente > 0.0001 &&
                 !widget.mesaComanda!.itensPagos.contains(i.id),
           )
           .toList();
@@ -713,7 +746,7 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
             id: i.itemId,
             nome: i.nome,
             preco: i.preco,
-            quantidade: i.quantidade,
+            quantidade: i.quantidadePendente,
             isServico: i.isServico,
             observacao: i.observacao,
           ),
@@ -1326,6 +1359,7 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
       _vendedorSelecionado = null;
       _tabelaPrecoAtiva = null;
       _descontoTotal = 0.0;
+      _dividirTotalRecebido = 0.0;
       _observacoesVenda = null;
       _pagamentosSalvos = [];
       _gridSelectedIndex = -1;
@@ -2731,153 +2765,205 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
   /// múltiplas formas (unidade, caixa, pacote, saco).
   void _exibirSelecaoFormaVenda(Produto produto, {bool manterFoco = false}) {
     final formas = produto.formasVendaEfetivas;
+    // Navegação por teclado: setas escolhem a forma, Enter confirma e Esc
+    // cancela, para o operador não precisar do mouse no PDV.
+    int formaIndex = 0;
+    final focusNode = FocusNode();
+    // Enquanto este diálogo está aberto, o Enter não pode cair no
+    // onSubmitted vazio do campo de busca (que finaliza a venda).
+    _dialogAberto = true;
     showDialog<FormaVenda>(
       context: context,
       barrierDismissible: true,
-      builder: (context) => Dialog(
-        backgroundColor: const Color(0xFF1E1E2E),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        child: Container(
-          width: 420,
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => Focus(
+          focusNode: focusNode,
+          autofocus: true,
+          onKeyEvent: (node, event) {
+            if (event is! KeyDownEvent || formas.isEmpty) {
+              return KeyEventResult.ignored;
+            }
+            final tecla = event.logicalKey;
+            if (tecla == LogicalKeyboardKey.arrowDown) {
+              setDialogState(() {
+                formaIndex = (formaIndex + 1) % formas.length;
+              });
+              return KeyEventResult.handled;
+            } else if (tecla == LogicalKeyboardKey.arrowUp) {
+              setDialogState(() {
+                formaIndex = (formaIndex - 1 + formas.length) % formas.length;
+              });
+              return KeyEventResult.handled;
+            } else if (tecla == LogicalKeyboardKey.enter ||
+                tecla == LogicalKeyboardKey.numpadEnter) {
+              // Confirma apenas a forma de venda; o evento não pode vazar
+              // para o campo de busca (Enter vazio finaliza a venda).
+              Navigator.pop(context, formas[formaIndex]);
+              return KeyEventResult.handled;
+            } else if (tecla == LogicalKeyboardKey.escape) {
+              Navigator.pop(context);
+              return KeyEventResult.handled;
+            }
+            return KeyEventResult.ignored;
+          },
+          child: Dialog(
+            backgroundColor: const Color(0xFF1E1E2E),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
+            ),
+            child: Container(
+              width: 420,
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: Colors.blueAccent.withOpacity(0.15),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: const Icon(
-                      Icons.import_export,
-                      color: Colors.blueAccent,
-                      size: 20,
-                    ),
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(8),
+                        decoration: BoxDecoration(
+                          color: Colors.blueAccent.withOpacity(0.15),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: const Icon(
+                          Icons.import_export,
+                          color: Colors.blueAccent,
+                          size: 20,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text(
+                              'ESCOLHA A FORMA DE VENDA',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 15,
+                              ),
+                            ),
+                            Text(
+                              produto.nome.toUpperCase(),
+                              style: TextStyle(
+                                color: Colors.white.withOpacity(0.5),
+                                fontSize: 11,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(
+                          Icons.close,
+                          color: Colors.white38,
+                          size: 18,
+                        ),
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        const Text(
-                          'ESCOLHA A FORMA DE VENDA',
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.bold,
-                            fontSize: 15,
+                  const SizedBox(height: 16),
+                  ...formas.asMap().entries.map((entry) {
+                    final forma = entry.value;
+                    final selecionada = entry.key == formaIndex;
+                    IconData icone;
+                    switch (forma.tipo) {
+                      case 'caixa':
+                        icone = Icons.inventory_outlined;
+                        break;
+                      case 'pacote':
+                        icone = Icons.widgets_outlined;
+                        break;
+                      case 'saco':
+                        icone = Icons.shopping_bag_outlined;
+                        break;
+                      default:
+                        icone = Icons.inventory_2_outlined;
+                    }
+                    final baixaFormatada =
+                        forma.quantidadeBaixa ==
+                            forma.quantidadeBaixa.roundToDouble()
+                        ? forma.quantidadeBaixa.toStringAsFixed(0)
+                        : forma.quantidadeBaixa.toString();
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: InkWell(
+                        onTap: () => Navigator.pop(context, forma),
+                        borderRadius: BorderRadius.circular(12),
+                        child: Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: selecionada
+                                ? Colors.blueAccent.withOpacity(0.18)
+                                : Colors.white.withOpacity(0.05),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: selecionada
+                                  ? Colors.blueAccent
+                                  : Colors.white.withOpacity(0.1),
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(icone, color: Colors.blueAccent, size: 22),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      forma.label,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 14,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      forma.vendePorEmbalagem
+                                          ? '1 ${produtoUnidadeLabel(forma.tipo)} = $baixaFormatada unidade(s)'
+                                          : 'Venda unitária',
+                                      style: TextStyle(
+                                        color: Colors.white.withOpacity(0.5),
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Text(
+                                _formatoMoeda.format(
+                                  forma.preco > 0 ? forma.preco : produto.preco,
+                                ),
+                                style: const TextStyle(
+                                  color: Colors.cyanAccent,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 14,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        Text(
-                          produto.nome.toUpperCase(),
-                          style: TextStyle(
-                            color: Colors.white.withOpacity(0.5),
-                            fontSize: 11,
-                          ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(
-                      Icons.close,
-                      color: Colors.white38,
-                      size: 18,
-                    ),
-                    onPressed: () => Navigator.pop(context),
-                  ),
+                      ),
+                    );
+                  }),
                 ],
               ),
-              const SizedBox(height: 16),
-              ...formas.map((forma) {
-                IconData icone;
-                switch (forma.tipo) {
-                  case 'caixa':
-                    icone = Icons.inventory_outlined;
-                    break;
-                  case 'pacote':
-                    icone = Icons.widgets_outlined;
-                    break;
-                  case 'saco':
-                    icone = Icons.shopping_bag_outlined;
-                    break;
-                  default:
-                    icone = Icons.inventory_2_outlined;
-                }
-                final baixaFormatada =
-                    forma.quantidadeBaixa ==
-                        forma.quantidadeBaixa.roundToDouble()
-                    ? forma.quantidadeBaixa.toStringAsFixed(0)
-                    : forma.quantidadeBaixa.toString();
-                return Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: InkWell(
-                    onTap: () => Navigator.pop(context, forma),
-                    borderRadius: BorderRadius.circular(12),
-                    child: Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(0.05),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: Colors.white.withOpacity(0.1),
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(icone, color: Colors.blueAccent, size: 22),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  forma.label,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 14,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  forma.vendePorEmbalagem
-                                      ? '1 $produtoUnidadeLabel(forma.tipo) = $baixaFormatada unidade(s)'
-                                      : 'Venda unitária',
-                                  style: TextStyle(
-                                    color: Colors.white.withOpacity(0.5),
-                                    fontSize: 11,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          Text(
-                            _formatoMoeda.format(
-                              forma.preco > 0 ? forma.preco : produto.preco,
-                            ),
-                            style: const TextStyle(
-                              color: Colors.cyanAccent,
-                              fontWeight: FontWeight.bold,
-                              fontSize: 14,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                );
-              }),
-            ],
+            ),
           ),
         ),
       ),
     ).then((formaSelecionada) {
+      // Libera a trava só depois do frame para o mesmo Enter não finalizar.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _dialogAberto = false;
+      });
       if (!mounted || formaSelecionada == null) return;
       _formaVendaPendente = formaSelecionada;
       // O vendedor já foi escolhido antes da forma de venda.
@@ -4562,6 +4648,548 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
     );
   }
 
+  /// Atalho do carrinho: manda os itens já lançados para uma mesa/comanda
+  /// aberta, sem fechar a venda.
+  Widget _chipAdicionarAComanda() {
+    final habilitado = _carrinho.isNotEmpty;
+    final cor = habilitado ? Colors.purpleAccent : Colors.white24;
+    return GestureDetector(
+      onTap: habilitado ? _enviarCarrinhoParaComanda : null,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: BoxDecoration(
+          color: habilitado
+              ? Colors.purple.withOpacity(0.12)
+              : Colors.white.withOpacity(0.05),
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(
+            color: habilitado
+                ? Colors.purpleAccent.withOpacity(0.25)
+                : Colors.white.withOpacity(0.1),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.table_restaurant, color: cor, size: 12),
+            const SizedBox(width: 4),
+            Text(
+              'ADICIONAR À COMANDA (F5)',
+              style: TextStyle(
+                color: cor,
+                fontSize: 10,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Setor do item na cozinha/bar, igual ao usado ao lançar pela tela de mesas.
+  String? _setorDoItemComanda(Produto? produto, DataService dataService) {
+    if (produto == null) return null;
+    final dep = produto.departamentoId;
+    if (dep != null && dep.isNotEmpty) {
+      final nome = dataService.nomeDepartamento(dep);
+      if (nome.isNotEmpty) return nome;
+    }
+    if (produto.paraCozinha == true) return 'Cozinha';
+    if (produto.paraBar == true) return 'Bar';
+    return null;
+  }
+
+  /// Numeração da mesa/comanda digitada no diálogo "ADICIONAR À COMANDA".
+  ///
+  /// Reaproveita a mesa/comanda ABERTA com esse número; se não existir nenhuma,
+  /// abre uma nova já com o carrinho — assim o operador não fica preso quando
+  /// ainda não há mesa/comanda cadastrada com aquele número.
+  Future<MesaComanda?> _mesaOuComandaPorNumero(
+    DataService dataService,
+    String numeroDigitado,
+    TipoControle tipo,
+  ) async {
+    final numero = numeroDigitado.trim();
+    if (numero.isEmpty) return null;
+
+    for (final m in dataService.mesasComandas) {
+      if (m.status != 'Aberta') continue;
+      if (m.tipo != tipo) continue;
+      if (m.id == DataService.carrinhoDeletadosId) continue;
+      if (!numeroMesaComandaIgual(m.numero, numero)) continue;
+      return m;
+    }
+
+    final usuario =
+        Provider.of<AuthService>(context, listen: false).usuarioAtual?.nome ??
+        'PDV';
+    final nova = MesaComanda(
+      id: const Uuid().v4(),
+      tipo: tipo,
+      numero: numero,
+      status: 'Aberta',
+      itens: const [],
+      usuarioCriou: usuario,
+    );
+    await dataService.addMesaComanda(nova);
+    return nova;
+  }
+
+  /// Escolhe (ou abre pelo número) uma mesa/comanda aberta e baixa nela os
+  /// itens do carrinho.
+  ///
+  /// Os itens saem do carrinho (já estão na comanda) e a venda segue livre,
+  /// como se a comanda tivesse sido aberta à parte.
+  Future<void> _enviarCarrinhoParaComanda() async {
+    if (_carrinho.isEmpty) return;
+
+    final dataService = Provider.of<DataService>(context, listen: false);
+    final abertas =
+        dataService.mesasComandas.where((m) => m.status == 'Aberta').toList()
+          ..sort((a, b) {
+            if (a.tipo != b.tipo) {
+              return a.tipo == TipoControle.comanda ? -1 : 1;
+            }
+            return a.numero.compareTo(b.numero);
+          });
+
+    final formatoMoeda = NumberFormat.currency(locale: 'pt_BR', symbol: 'R\$');
+    // Sem TextEditingController de propósito: o controller descartado no
+    // momento em que o diálogo fecha ainda era usado pelo TextField durante a
+    // animação de saída e derrubava a árvore de widgets.
+    var numeroDigitado = '';
+    // Comanda é o lançamento principal; a mesa fica como alternativa.
+    var tipoNovo = TipoControle.comanda;
+    // Navegação por setas na lista de abertas (↑ ↓ correm, Enter abre).
+    var indiceSelecionado = -1;
+    final scrollLista = ScrollController();
+    final chavesLista = <String, GlobalKey>{};
+
+    final escolhida = await showDialog<MesaComanda>(
+      context: context,
+      builder: (dialogCtx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          Widget chipTipo(String rotulo, TipoControle tipo, IconData icone) {
+            final ativo = tipoNovo == tipo;
+            return GestureDetector(
+              onTap: () => setDialogState(() => tipoNovo = tipo),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: ativo
+                      ? Colors.purple.withOpacity(0.25)
+                      : Colors.white.withOpacity(0.05),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(
+                    color: ativo
+                        ? Colors.purpleAccent
+                        : Colors.white.withOpacity(0.15),
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      icone,
+                      size: 14,
+                      color: ativo ? Colors.purpleAccent : Colors.grey,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      rotulo,
+                      style: TextStyle(
+                        color: ativo ? Colors.white : Colors.grey,
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }
+
+          Future<void> abrirNumero() async {
+            final numero = numeroDigitado.trim();
+            if (numero.isEmpty) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('Digite o número da comanda ou mesa.'),
+                  backgroundColor: Colors.red,
+                ),
+              );
+              return;
+            }
+            try {
+              final alvo = await _mesaOuComandaPorNumero(
+                dataService,
+                numero,
+                tipoNovo,
+              );
+              if (alvo != null && ctx.mounted) Navigator.pop(ctx, alvo);
+            } catch (e) {
+              if (!ctx.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text('Erro ao abrir o número $numero: $e'),
+                  backgroundColor: Colors.red,
+                ),
+              );
+            }
+          }
+
+          void moverSelecao(int passo) {
+            if (abertas.isEmpty) return;
+            setDialogState(() {
+              indiceSelecionado = (indiceSelecionado + passo).clamp(
+                0,
+                abertas.length - 1,
+              );
+            });
+            final chave = chavesLista[abertas[indiceSelecionado].id];
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              final itemCtx = chave?.currentContext;
+              if (itemCtx != null && itemCtx.mounted) {
+                Scrollable.ensureVisible(
+                  itemCtx,
+                  duration: const Duration(milliseconds: 120),
+                  alignment: 0.5,
+                );
+              }
+            });
+          }
+
+          void abrirSelecionadaOuNumero() {
+            if (indiceSelecionado >= 0 && indiceSelecionado < abertas.length) {
+              Navigator.pop(ctx, abertas[indiceSelecionado]);
+              return;
+            }
+            abrirNumero();
+          }
+
+          return CallbackShortcuts(
+            bindings: <ShortcutActivator, VoidCallback>{
+              const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
+                  moverSelecao(1),
+              const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
+                  moverSelecao(-1),
+            },
+            child: AlertDialog(
+            backgroundColor: const Color(0xFF1E1E2E),
+            title: const Text(
+              'Lançar itens na comanda',
+              style: TextStyle(color: Colors.white, fontSize: 16),
+            ),
+            content: SizedBox(
+              width: 400,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      chipTipo(
+                        'Comanda',
+                        TipoControle.comanda,
+                        Icons.receipt_long,
+                      ),
+                      const SizedBox(width: 8),
+                      chipTipo(
+                        'Mesa',
+                        TipoControle.mesa,
+                        Icons.table_restaurant,
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    autofocus: true,
+                    onChanged: (valor) {
+                      numeroDigitado = valor;
+                      // Digitou número: o Enter volta a valer o campo.
+                      if (indiceSelecionado >= 0) {
+                        setDialogState(() => indiceSelecionado = -1);
+                      }
+                    },
+                    keyboardType: TextInputType.number,
+                    textInputAction: TextInputAction.done,
+                    onSubmitted: (_) => abrirSelecionadaOuNumero(),
+                    style: const TextStyle(color: Colors.white),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      hintText: 'Nº da comanda/mesa',
+                      hintStyle: const TextStyle(
+                        color: Colors.grey,
+                        fontSize: 12,
+                      ),
+                      prefixIcon: const Icon(
+                        Icons.tag,
+                        color: Colors.grey,
+                        size: 18,
+                      ),
+                      suffixIcon: IconButton(
+                        icon: const Icon(
+                          Icons.arrow_forward,
+                          color: Colors.purpleAccent,
+                        ),
+                        onPressed: abrirNumero,
+                      ),
+                      filled: true,
+                      fillColor: Colors.white.withOpacity(0.05),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    abertas.isEmpty
+                        ? 'Nenhuma mesa ou comanda aberta. Digite o número '
+                              'para abrir uma nova.'
+                        : 'Abertas agora (setas ↑ ↓ e Enter):',
+                    style: const TextStyle(color: Colors.grey, fontSize: 11),
+                  ),
+                  const SizedBox(height: 4),
+                  SizedBox(
+                    height: 250,
+                    child: abertas.isEmpty
+                        ? const SizedBox.shrink()
+                        : ListView.builder(
+                            controller: scrollLista,
+                            itemCount: abertas.length,
+                            itemBuilder: (ctx, index) {
+                              final mesa = abertas[index];
+                              final ehMesa = mesa.tipo == TipoControle.mesa;
+                              final selecionada = index == indiceSelecionado;
+                              return ListTile(
+                                key: chavesLista.putIfAbsent(
+                                  mesa.id,
+                                  () => GlobalKey(),
+                                ),
+                                dense: true,
+                                tileColor: selecionada
+                                    ? Colors.purple.withOpacity(0.18)
+                                    : null,
+                                leading: Icon(
+                                  ehMesa
+                                      ? Icons.table_restaurant
+                                      : Icons.receipt_long,
+                                  color: ehMesa
+                                      ? Colors.orange
+                                      : Colors.purpleAccent,
+                                  size: 20,
+                                ),
+                                title: Text(
+                                  '${ehMesa ? 'Mesa' : 'Comanda'} ${mesa.numero}',
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                                subtitle: Text(
+                                  '${mesa.itens.length} item(ns) • '
+                                  '${formatoMoeda.format(mesa.totalCalculado)}',
+                                  style: const TextStyle(
+                                    color: Colors.grey,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                                onTap: () => Navigator.pop(ctx, mesa),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text(
+                  'Cancelar',
+                  style: TextStyle(color: Colors.grey),
+                ),
+              ),
+            ],
+            ),
+          );
+        },
+      ),
+    );
+
+    if (escolhida == null || !mounted) return;
+
+    final usuario =
+        Provider.of<AuthService>(context, listen: false).usuarioAtual?.nome ??
+        'PDV';
+
+    final novosItens = <ItemMesaComanda>[];
+    for (final item in _carrinho) {
+      final produto = dataService.getProdutoById(item.id);
+      novosItens.add(
+        ItemMesaComanda(
+          id: const Uuid().v4(),
+          itemId: item.id,
+          nome: item.nome,
+          quantidade: item.quantidade,
+          preco: item.preco,
+          isServico: item.isServico,
+          paraCozinha: produto?.paraCozinha,
+          paraBar: produto?.paraBar,
+          local: _setorDoItemComanda(produto, dataService),
+          status: StatusItem.pendente,
+          observacao: item.observacao,
+          adicionais: item.adicionais,
+          usuarioCriou: usuario,
+          acaoRealizada: 'Item lançado pelo PDV',
+          cobrarGarcom: produto?.cobrarGarcom ?? true,
+        ),
+      );
+    }
+
+    // Procura a versão mais nova da mesa antes de gravar (o sync pode ter
+    // trocado o objeto) e preserva os itens que já estavam nela.
+    MesaComanda destino = escolhida;
+    for (final m in dataService.mesasComandas) {
+      if (m.id == escolhida.id) {
+        destino = m;
+        break;
+      }
+    }
+
+    final atualizada = destino.copyWith(
+      itens: [...destino.itens, ...novosItens],
+      updatedAt: DateTime.now(),
+    );
+
+    try {
+      await dataService.updateMesaComanda(atualizada);
+      // Via de produção (cozinha/bar) dos itens que acabaram de entrar.
+      await _imprimirProducaoComanda(novosItens, destino, dataService);
+      // A venda segue livre para o próximo cliente: os itens já estão na
+      // comanda e não devem ser vinculados automaticamente ao próximo carrinho.
+      setState(_carrinho.clear);
+      _salvarCarrinho();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '${novosItens.length} item(ns) lançado(s) na '
+            '${destino.tipo == TipoControle.mesa ? 'mesa' : 'comanda'} '
+            '${destino.numero}.',
+          ),
+          backgroundColor: Colors.green,
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 3),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Erro ao lançar na comanda: $e'),
+          backgroundColor: Colors.red,
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+  }
+
+  /// Imprime a via de produção (cozinha/bar) dos itens recém-lançados na
+  /// comanda pelo PDV — mesma regra da tela de mesas: a impressora vem do
+  /// departamento do produto; produto sem impressora usa o setor do item.
+  Future<void> _imprimirProducaoComanda(
+    List<ItemMesaComanda> novosItens,
+    MesaComanda destino,
+    DataService dataService,
+  ) async {
+    try {
+      final empresa = dataService.empresaAtual;
+      if (empresa == null) {
+        debugPrint('>>> [Producao] ❌ Empresa é null, abortando impressão');
+        return;
+      }
+
+      final produtosPorId = <String, Produto>{
+        for (final p in dataService.produtos) p.id: p,
+      };
+      final itensComImpressora = <ItemProducaoInput>[];
+      final semImpressoraPorSetor = <String, List<ItemProducaoInput>>{};
+
+      for (final i in novosItens) {
+        if (i.isServico) continue;
+        final input = ItemProducaoInput(
+          id: i.itemId,
+          nome: i.nome,
+          quantidade: i.quantidade,
+          observacao: i.observacao,
+          adicionais: i.adicionais.map((a) => a.nome).toList(),
+          dataHora: i.dataHora,
+          usuarioCriou: i.usuarioCriou,
+        );
+        final produto = produtosPorId[i.itemId];
+        final destinos = produto == null
+            ? const <DestinoProducao>[]
+            : ProducaoPdfService.destinosDoProduto(
+                produto: produto,
+                dataService: dataService,
+              );
+        if (destinos.isEmpty) {
+          semImpressoraPorSetor
+              .putIfAbsent(i.local ?? 'Outros', () => [])
+              .add(input);
+        } else {
+          itensComImpressora.add(input);
+        }
+      }
+
+      if (itensComImpressora.isEmpty && semImpressoraPorSetor.isEmpty) return;
+
+      final detalhes = DetalhesTicketProducao(
+        mesaComanda:
+            '${destino.tipo == TipoControle.mesa ? "MESA" : "COMANDA"} '
+            '${destino.numero}',
+        observacoesGerais: destino.observacao,
+        dataPedido: DateTime.now(),
+        usuarioCriou:
+            dataService.responsavelAtivo ?? dataService.usuarioAtualNome,
+      );
+
+      var totalImpressos = 0;
+      if (itensComImpressora.isNotEmpty) {
+        totalImpressos += await ProducaoPdfService.imprimirTicketsProducao(
+          itens: itensComImpressora,
+          dataService: dataService,
+          empresa: empresa,
+          numeroDocumento: destino.numero,
+          clienteNome: destino.clienteNome,
+          detalhes: detalhes,
+        );
+      }
+      for (final entry in semImpressoraPorSetor.entries) {
+        totalImpressos += await ProducaoPdfService.imprimirTicketsProducao(
+          itens: entry.value,
+          dataService: dataService,
+          empresa: empresa,
+          numeroDocumento: destino.numero,
+          clienteNome: destino.clienteNome,
+          detalhes: detalhes,
+          setorForcado: entry.key == 'Outros' ? null : entry.key,
+        );
+      }
+      debugPrint(
+        '>>> [Producao] $totalImpressos ticket(s) de produção impressos '
+        '(comanda ${destino.numero})',
+      );
+    } catch (e) {
+      debugPrint('>>> [Producao] ❌ Erro ao imprimir produção: $e');
+    }
+  }
+
   void _aplicarDescontoTotal() {
     final formatoMoeda = NumberFormat.currency(locale: 'pt_BR', symbol: 'R\$');
     final subtotalSemDesconto = _totalCarrinhoSemDesconto;
@@ -4961,6 +5589,15 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
         ? ''
         : int.tryParse(queryNumeros)?.toString() ?? queryNumeros;
 
+    // Detecta se a busca é "orientada a código":
+    // - número puro (ex: "4315"), ou
+    // - prefixo "cod-" (ex: "cod-4315"), ou
+    // - padrão alfanumérico de código (ex: "COD-", "PRD-" etc.)
+    final ehBuscaPorCodigo =
+        ehNumero ||
+        buscaLower.startsWith('cod-') ||
+        RegExp(r'^[a-z]{2,5}-').hasMatch(buscaLower);
+
     // 1. FILTRAR PRODUTOS
     for (final produto in dataService.produtos) {
       final codigo = (produto.codigo ?? '').trim();
@@ -4972,32 +5609,57 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
         return b == termoFinal || bLower.startsWith(buscaLower);
       });
 
-      final ehMatchCodigoOuBarras =
-          codigoLower == buscaLower ||
-          codigoLower == 'cod-$buscaLower' ||
-          codigo == termoFinal ||
-          barrasExatoOuPrefixo ||
-          codigoLower.startsWith(buscaLower) ||
-          codigoLower.startsWith('cod-$buscaLower');
+      // Extrai parte numérica do código (sem zeros à esquerda)
+      final codigoNumeros = codigo.replaceAll(RegExp(r'[^0-9]'), '');
+      final codigoNumSemZeros = codigoNumeros.isEmpty
+          ? ''
+          : (int.tryParse(codigoNumeros)?.toString() ?? codigoNumeros);
+
+      // Verifica match exato numérico (ex: "4315" == COD-4315)
+      final codigoExatoNumerico =
+          queryNumerosSemZeros.isNotEmpty &&
+          (codigoNumSemZeros == queryNumerosSemZeros ||
+              codigoNumeros == queryNumeros);
 
       final descricao = (produto.descricao ?? '').toLowerCase().trim();
 
-      // MATCH EXATO (PRIORIDADE 1)
+      // ── PRIORIDADE 1: MATCH EXATO ──────────────────────────────────────────
       if (codigoLower == buscaLower ||
           codigoLower == 'cod-$buscaLower' ||
           codigo == termoFinal ||
           todosBarras.contains(termoFinal) ||
+          codigoExatoNumerico ||
           descricao == buscaLower) {
         exatos.add(produto);
         continue;
       }
 
-      // MATCH NOME/DESCRIÇÃO (PRIORIDADE 2)
-      // Vem na frente dos códigos: digitando "51" o operador precisa ver o
-      // produto cuja DESCRIÇÃO é "51 ICE" perto do topo, e não depois de
-      // dezenas de códigos 510, 511, 512... ou 151, 251, 351...
-      // Aqui as palavras valem em qualquer ordem, valem pedaços de palavra e
-      // vale errar a digitação ("primer racas pequeas", "premier filhos").
+      // ── PRIORIDADE 2 (busca por código): PREFIXO DO CÓDIGO ────────────────
+      // Quando a busca é "orientada a código" (número ou "cod-"), o prefixo
+      // do código vem ANTES da busca por nome. Assim "4315" traz "COD-4315"
+      // no topo, e não produtos cujo nome contém "4315" por coincidência.
+      if (ehBuscaPorCodigo) {
+        if (codigoLower.startsWith(buscaLower) ||
+            codigoLower.startsWith('cod-$buscaLower') ||
+            barrasExatoOuPrefixo) {
+          codigoPrefixo.add(produto);
+          continue;
+        }
+        if (queryNumerosSemZeros.length >= 2 &&
+            codigoNumSemZeros.startsWith(queryNumerosSemZeros)) {
+          codigoPrefixo.add(produto);
+          continue;
+        }
+        if (queryNumerosSemZeros.isNotEmpty &&
+            codigoNumSemZeros.contains(queryNumerosSemZeros)) {
+          codigoContem.add(produto);
+          continue;
+        }
+      }
+
+      // ── PRIORIDADE 3: MATCH NOME/DESCRIÇÃO ────────────────────────────────
+      // Palavras em qualquer ordem, aceita pedaço de palavra e
+      // pequenos erros de digitação ("primer racas pequeas", "premier filhos").
       final nota = BuscaProdutos.pontuar(produto, termosBusca, consultaNorm);
       if (nota > 0) {
         nomes.add(produto);
@@ -5005,15 +5667,19 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
         continue;
       }
 
-      // MATCH CÓDIGO POR PREFIXO (PRIORIDADE 3)
-      if (codigoLower.startsWith(buscaLower) ||
-          codigoLower.startsWith('cod-$buscaLower')) {
-        codigoPrefixo.add(produto);
-        continue;
+      // ── PRIORIDADE 4: PREFIXO DO CÓDIGO (busca textual sem número) ────────
+      if (!ehBuscaPorCodigo) {
+        if (codigoLower.startsWith(buscaLower) ||
+            codigoLower.startsWith('cod-$buscaLower') ||
+            barrasExatoOuPrefixo) {
+          codigoPrefixo.add(produto);
+          continue;
+        }
       }
 
-      // MATCH CÓDIGO EM QUALQUER POSIÇÃO (PRIORIDADE 4)
-      if (queryNumerosSemZeros.isNotEmpty &&
+      // ── PRIORIDADE 5: CÓDIGO EM QUALQUER POSIÇÃO ──────────────────────────
+      if (!ehBuscaPorCodigo &&
+          queryNumerosSemZeros.isNotEmpty &&
           codigo.contains(queryNumerosSemZeros)) {
         codigoContem.add(produto);
       }
@@ -5034,9 +5700,9 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
       final notaA = notasPorProduto[a] ?? 0;
       final notaB = notasPorProduto[b] ?? 0;
       if (notaA != notaB) return notaB.compareTo(notaA);
-      return (a.nome as String)
-          .toLowerCase()
-          .compareTo((b.nome as String).toLowerCase());
+      return (a.nome as String).toLowerCase().compareTo(
+        (b.nome as String).toLowerCase(),
+      );
     });
     codigoPrefixo.sort((a, b) => (a.codigo ?? '').compareTo(b.codigo ?? ''));
     codigoContem.sort((a, b) => (a.codigo ?? '').compareTo(b.codigo ?? ''));
@@ -7306,7 +7972,8 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
   /// Ambas as ações limpam o aviso (some o ponto vermelho no Central) e
   /// evitam dupla impressão com o _autoProcessarPedidoEcommerce.
   Future<void> _abrirPopupConfirmarRejeitarPedidoEcommerce(
-      ({String numero, String cliente, double total}) aviso) async {
+    ({String numero, String cliente, double total}) aviso,
+  ) async {
     final dataServiceInicial = Provider.of<DataService>(context, listen: false);
     if (dataServiceInicial.autoConfirmarPedidosSite) {
       // Pedido ja aceito/impresso automaticamente: nada a decidir aqui.
@@ -7350,10 +8017,13 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
       if (!mounted) return;
 
       // Busca o pedido completo pelo número para alterar o status e imprimir.
-      final pedido = pedidoAviso ?? dataService.pedidos.firstWhere(
-        (p) => p.numero == aviso.numero,
-        orElse: () => throw Exception('Pedido ${aviso.numero} não encontrado'),
-      );
+      final pedido =
+          pedidoAviso ??
+          dataService.pedidos.firstWhere(
+            (p) => p.numero == aviso.numero,
+            orElse: () =>
+                throw Exception('Pedido ${aviso.numero} não encontrado'),
+          );
 
       if (confirmado == true) {
         // Confirmar: "Em Andamento" + imprimir cupom térmico.
@@ -7405,7 +8075,8 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
     final itens = pedido?.produtos ?? const <ItemPedido>[];
     final taxaEntrega = delivery?.taxaEntrega ?? 0.0;
     final total = pedido?.total ?? aviso.total;
-    final retirada = pedido?.origem == 'E-commerce - Retirada' ||
+    final retirada =
+        pedido?.origem == 'E-commerce - Retirada' ||
         (pedido != null && delivery == null);
 
     return SingleChildScrollView(
@@ -7434,10 +8105,7 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
               'R\$ ${taxaEntrega.toStringAsFixed(2)}',
             ),
           const Divider(height: 20),
-          const Text(
-            'Produtos',
-            style: TextStyle(fontWeight: FontWeight.bold),
-          ),
+          const Text('Produtos', style: TextStyle(fontWeight: FontWeight.bold)),
           const SizedBox(height: 6),
           if (itens.isEmpty)
             const Text(
@@ -9450,15 +10118,22 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
 
       // No celular (Android/iOS): se o operador fechou a venda, enviar para o Caixa Físico imprimir
       if (FilaImpressaoService.ehDispositivoMovel) {
-        unawaited(FilaImpressaoService.enfileirarVendaParaImpressao(
-          venda: vendaBalcao,
-          empresaId: empresaConfigImpressao?.id ?? dataService.currentEmpresaId ?? '',
-        ));
+        unawaited(
+          FilaImpressaoService.enfileirarVendaParaImpressao(
+            venda: vendaBalcao,
+            empresaId:
+                empresaConfigImpressao?.id ??
+                dataService.currentEmpresaId ??
+                '',
+          ),
+        );
       }
 
       // IMPRESSÃO AUTOMÁTICA DO CUPOM (configurável) — o operador não precisa
       // clicar em "Imprimir": ao concluir a venda o cupom sai sozinho.
-      if (!FilaImpressaoService.ehDispositivoMovel && imprimirCupomAuto && empresaConfigImpressao != null) {
+      if (!FilaImpressaoService.ehDispositivoMovel &&
+          imprimirCupomAuto &&
+          empresaConfigImpressao != null) {
         try {
           await VendaPDFService.imprimirPDFTermico(
             venda: vendaBalcao,
@@ -9972,10 +10647,12 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
 
       // No celular (Android/iOS): se salvou pedido/delivery, enviar para o Caixa Físico imprimir
       if (FilaImpressaoService.ehDispositivoMovel) {
-        unawaited(FilaImpressaoService.enfileirarPedidoParaImpressao(
-          pedido: pedidoVendaSalva,
-          empresaId: dataService.currentEmpresaId ?? '',
-        ));
+        unawaited(
+          FilaImpressaoService.enfileirarPedidoParaImpressao(
+            pedido: pedidoVendaSalva,
+            empresaId: dataService.currentEmpresaId ?? '',
+          ),
+        );
       }
 
       // IMPRIMIR TICKETS DE PRODUÇÃO (a própria função respeita a configuração)
@@ -10123,8 +10800,16 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
     return texto.replaceAll('.', ',');
   }
 
-  void _abrirDialogDividirConta() {
+  void _abrirDialogDividirConta({
+    bool continuarSessao = false,
+    String modoInicial = 'itens',
+    bool deixarRestantePendenteInicial = true,
+  }) {
     if (_carrinho.isEmpty) return;
+
+    if (!continuarSessao) {
+      _dividirTotalRecebido = 0.0;
+    }
 
     final dataService = Provider.of<DataService>(context, listen: false);
     final authService = Provider.of<AuthService>(context, listen: false);
@@ -10139,7 +10824,9 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
     }
 
     // Estado para modo de pagamento: 'itens' ou 'valor'
-    String modoPagamento = 'itens';
+    String modoPagamento = modoInicial == 'valor' ? 'valor' : 'itens';
+    // No modo "Pagar por Valor", decide se o que sobrar vira conta a pagar.
+    bool deixarRestantePendente = deixarRestantePendenteInicial;
     final valorLivreController = TextEditingController();
 
     showDialog(
@@ -10298,6 +10985,50 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
+                    if (_dividirTotalRecebido > 0.005) ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: Colors.greenAccent.withOpacity(0.12),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: Colors.greenAccent.withOpacity(0.35),
+                          ),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(
+                              Icons.check_circle,
+                              color: Colors.greenAccent,
+                              size: 18,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                'Já recebido nesta divisão: '
+                                'R\$ ${_dividirTotalRecebido.toStringAsFixed(2)}',
+                                style: const TextStyle(
+                                  color: Colors.greenAccent,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              'Falta R\$ ${(_mesaComandaVinculada?.totalPendente ?? _totalCarrinho).toStringAsFixed(2)}',
+                              style: TextStyle(
+                                color: Colors.white.withOpacity(0.7),
+                                fontSize: 11,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                    ],
                     if (!isModoValor) ...[
                       Text(
                         'Selecione a quantidade de cada produto que esta pessoa vai pagar agora:',
@@ -10380,6 +11111,48 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                           );
                         }).toList(),
                       ),
+                      const SizedBox(height: 8),
+                      if (valorLivre > _totalCarrinho + 0.005) ...[
+                        Text(
+                          'O valor informado é maior que o saldo de '
+                          'R\$ ${_totalCarrinho.toStringAsFixed(2)}.',
+                          style: const TextStyle(
+                            color: Colors.redAccent,
+                            fontSize: 11,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                      ],
+                      if (_mesaComandaVinculada == null)
+                        SwitchListTile.adaptive(
+                          contentPadding: EdgeInsets.zero,
+                          value: deixarRestantePendente,
+                          onChanged: (v) =>
+                              setDialogState(() => deixarRestantePendente = v),
+                          activeColor: Colors.orangeAccent,
+                          title: const Text(
+                            'Deixar o restante pendente',
+                            style: TextStyle(color: Colors.white, fontSize: 13),
+                          ),
+                          subtitle: Text(
+                            deixarRestantePendente
+                                ? 'O que sobrar vira uma conta a pagar no PDV.'
+                                : 'O restante continua no carrinho para novas divisões.',
+                            style: TextStyle(
+                              color: Colors.white.withOpacity(0.55),
+                              fontSize: 11,
+                            ),
+                          ),
+                        )
+                      else
+                        Text(
+                          'O restante fica registrado na mesa/comanda para '
+                          'pagamento posterior.',
+                          style: TextStyle(
+                            color: Colors.orangeAccent.withOpacity(0.85),
+                            fontSize: 11,
+                          ),
+                        ),
                     ],
                     if (!isModoValor) ...[
                       Flexible(
@@ -10478,10 +11251,9 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                                               });
                                             },
                                             child: Container(
-                                              constraints:
-                                                  const BoxConstraints(
-                                                    minWidth: 40,
-                                                  ),
+                                              constraints: const BoxConstraints(
+                                                minWidth: 40,
+                                              ),
                                               alignment: Alignment.center,
                                               child: Text(
                                                 qtySelecionada > 0.0
@@ -10493,8 +11265,7 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                                                   color: qtySelecionada > 0.0
                                                       ? Colors.greenAccent
                                                       : Colors.white38,
-                                                  fontSize:
-                                                      qtySelecionada > 0.0
+                                                  fontSize: qtySelecionada > 0.0
                                                       ? 16
                                                       : 11,
                                                   fontWeight: FontWeight.bold,
@@ -10619,6 +11390,38 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                         ],
                       ),
                     ),
+                    const SizedBox(height: 12),
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        final ds = dataService;
+                        Navigator.pop(context);
+                        WidgetsBinding.instance.addPostFrameCallback((_) {
+                          if (mounted) _deixarRestoComoContaPendente(ds);
+                        });
+                      },
+                      icon: const Icon(
+                        Icons.receipt_long,
+                        size: 18,
+                        color: Colors.orangeAccent,
+                      ),
+                      label: const Text(
+                        'DEIXAR RESTO PENDENTE (CONTA A PAGAR)',
+                        style: TextStyle(
+                          color: Colors.orangeAccent,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 11,
+                        ),
+                      ),
+                      style: OutlinedButton.styleFrom(
+                        side: BorderSide(
+                          color: Colors.orangeAccent.withOpacity(0.5),
+                        ),
+                        padding: const EdgeInsets.symmetric(vertical: 12),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -10632,98 +11435,102 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                 ),
                 if (isModoValor) ...[
                   ElevatedButton(
-                    onPressed: valorLivre > 0.0
+                    onPressed:
+                        valorLivre > 0.0 && valorLivre <= _totalCarrinho + 0.005
                         ? () async {
+                            if (_estaFinalizando) return;
                             Navigator.pop(context);
+                            final cron = Stopwatch()..start();
                             final usuarioLogado =
                                 authService.usuarioAtual?.nome ?? 'Sistema';
 
-                            // Solicitar identificação / nome se não houver cliente selecionado
+                            // O nome só é solicitado quando o restante será
+                            // realmente deixado como conta a pagar. Receber uma
+                            // parte (ou continuar dividindo) não exige cadastro.
+                            final totalCarrinhoAtual = _totalCarrinho;
+                            final restantePrevisto =
+                                totalCarrinhoAtual - valorLivre;
+                            final vaiDeixarContaPendente =
+                                _mesaComandaVinculada == null &&
+                                deixarRestantePendente &&
+                                restantePrevisto > 0.01;
+
                             String? nomeIdentificacao = _nomeNfce;
-                            if (_clienteSelecionado == null &&
+                            if (vaiDeixarContaPendente &&
+                                _clienteSelecionado == null &&
                                 (nomeIdentificacao == null ||
-                                    nomeIdentificacao.trim().isEmpty)) {
-                              if (pageContext.mounted) {
-                                final nameController = TextEditingController();
-                                nomeIdentificacao = await showDialog<String>(
-                                  context: pageContext,
-                                  builder: (ctx) => AlertDialog(
-                                    backgroundColor: const Color(0xFF1E1E2E),
-                                    shape: RoundedRectangleBorder(
-                                      borderRadius: BorderRadius.circular(20),
+                                    nomeIdentificacao.trim().isEmpty) &&
+                                pageContext.mounted) {
+                              final nameController = TextEditingController();
+                              nomeIdentificacao = await showDialog<String>(
+                                context: pageContext,
+                                builder: (ctx) => AlertDialog(
+                                  backgroundColor: const Color(0xFF1E1E2E),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(20),
+                                  ),
+                                  title: const Text(
+                                    'Identificar Conta a Pagar',
+                                    style: TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 16,
                                     ),
-                                    title: const Text(
-                                      'Identificar Venda / Cliente',
-                                      style: TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 16,
+                                  ),
+                                  content: TextField(
+                                    controller: nameController,
+                                    autofocus: true,
+                                    textInputAction: TextInputAction.done,
+                                    style: const TextStyle(color: Colors.white),
+                                    decoration: InputDecoration(
+                                      labelText: 'Nome do Cliente ou Conta',
+                                      labelStyle: const TextStyle(
+                                        color: Colors.white70,
+                                      ),
+                                      hintText: 'Ex: João, Conta balcão...',
+                                      hintStyle: TextStyle(
+                                        color: Colors.white.withOpacity(0.3),
+                                      ),
+                                      filled: true,
+                                      fillColor: Colors.black26,
+                                      border: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(12),
                                       ),
                                     ),
-                                    content: TextField(
-                                      controller: nameController,
-                                      autofocus: true,
-                                      textInputAction: TextInputAction.done,
-                                      style: const TextStyle(
-                                        color: Colors.white,
+                                    onSubmitted: (_) => Navigator.pop(
+                                      ctx,
+                                      nameController.text.trim(),
+                                    ),
+                                  ),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () => Navigator.pop(ctx, null),
+                                      child: const Text(
+                                        'IGNORAR',
+                                        style: TextStyle(color: Colors.white54),
                                       ),
-                                      decoration: InputDecoration(
-                                        labelText: 'Nome do Cliente ou Mesa',
-                                        labelStyle: const TextStyle(
-                                          color: Colors.white70,
-                                        ),
-                                        hintText:
-                                            'Ex: João, Mesa 05, Balcão...',
-                                        hintStyle: TextStyle(
-                                          color: Colors.white.withOpacity(0.3),
-                                        ),
-                                        filled: true,
-                                        fillColor: Colors.black26,
-                                        border: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(
-                                            12,
-                                          ),
-                                        ),
-                                      ),
-                                      onSubmitted: (_) => Navigator.pop(
+                                    ),
+                                    ElevatedButton(
+                                      onPressed: () => Navigator.pop(
                                         ctx,
                                         nameController.text.trim(),
                                       ),
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: Colors.orange,
+                                      ),
+                                      child: const Text(
+                                        'SALVAR',
+                                        style: TextStyle(
+                                          color: Colors.white,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
                                     ),
-                                    actions: [
-                                      TextButton(
-                                        onPressed: () =>
-                                            Navigator.pop(ctx, null),
-                                        child: const Text(
-                                          'IGNORAR',
-                                          style: TextStyle(
-                                            color: Colors.white54,
-                                          ),
-                                        ),
-                                      ),
-                                      ElevatedButton(
-                                        onPressed: () => Navigator.pop(
-                                          ctx,
-                                          nameController.text.trim(),
-                                        ),
-                                        style: ElevatedButton.styleFrom(
-                                          backgroundColor:
-                                              Colors.green.shade700,
-                                        ),
-                                        child: const Text(
-                                          'SALVAR',
-                                          style: TextStyle(
-                                            color: Colors.white,
-                                            fontWeight: FontWeight.bold,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                );
-                                if (nomeIdentificacao != null &&
-                                    nomeIdentificacao.isNotEmpty) {
-                                  _nomeNfce = nomeIdentificacao;
-                                }
+                                  ],
+                                ),
+                              );
+                              if (nomeIdentificacao != null &&
+                                  nomeIdentificacao.isNotEmpty) {
+                                _nomeNfce = nomeIdentificacao;
                               }
                             }
 
@@ -10759,7 +11566,14 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                                 mesaAtualizada,
                               );
                               _mesaComandaVinculada = mesaAtualizada;
-                              dataService.salvarImediatamente();
+                              // NÃO chamar salvarImediatamente() aqui: ele reescreve a
+                              // base inteira (milhares de produtos) e segura as
+                              // divisões seguintes na fila do banco local. A comanda
+                              // já foi gravada por updateMesaComanda().
+                              debugPrint(
+                                '>>> [Dividir-TEMPO] comanda atualizada em '
+                                '${cron.elapsedMilliseconds} ms',
+                              );
 
                               final pendente = mesaAtualizada.totalPendente;
                               if (pageContext.mounted) {
@@ -10796,6 +11610,11 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                               final ratioRestante = totalCarrinho > 0
                                   ? (restante / totalCarrinho).clamp(0.0, 1.0)
                                   : 0.0;
+                              // Quando o operador escolhe continuar dividindo, a
+                              // parte paga é baixada proporcionalmente (quantidade)
+                              // e o saldo permanece no carrinho para novas divisões.
+                              final continuarNoCarrinho =
+                                  !deixarRestantePendente && restante > 0.01;
 
                               final pagamentoRecebido = PagamentoPedido(
                                 id: uuid.v4(),
@@ -10814,15 +11633,10 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                                       nome: item.nome,
                                       precoUnitario: item.isBrinde
                                           ? 0.0
-                                          : item.preco * ratioPago,
-                                      precoOriginal: item.precoOriginal != null
-                                          ? item.precoOriginal! * ratioPago
-                                          : null,
-                                      precoSemPromocao:
-                                          item.precoSemPromocao != null
-                                          ? item.precoSemPromocao! * ratioPago
-                                          : null,
-                                      quantidade: item.quantidade,
+                                          : item.preco,
+                                      precoOriginal: item.precoOriginal,
+                                      precoSemPromocao: item.precoSemPromocao,
+                                      quantidade: item.quantidade * ratioPago,
                                       isServico: item.isServico,
                                       fornecedorNome: item.fornecedorNome,
                                       vendedorId: item.vendedorId,
@@ -10832,9 +11646,7 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                                       opcoesCombo: item.opcoesCombo,
                                       variacoesSelecionadas:
                                           item.variacoesSelecionadas,
-                                      precoTabela: item.precoTabela != null
-                                          ? item.precoTabela! * ratioPago
-                                          : null,
+                                      precoTabela: item.precoTabela,
                                       baixaProporcional: item.baixaProporcional,
                                       unidadeVenda: item.unidadeVenda,
                                       quantidadeBaixa: item.quantidadeBaixa,
@@ -10849,16 +11661,11 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                                       nome: item.nome,
                                       precoUnitario: item.isBrinde
                                           ? 0.0
-                                          : item.preco * ratioRestante,
-                                      precoOriginal: item.precoOriginal != null
-                                          ? item.precoOriginal! * ratioRestante
-                                          : null,
-                                      precoSemPromocao:
-                                          item.precoSemPromocao != null
-                                          ? item.precoSemPromocao! *
-                                                ratioRestante
-                                          : null,
-                                      quantidade: item.quantidade,
+                                          : item.preco,
+                                      precoOriginal: item.precoOriginal,
+                                      precoSemPromocao: item.precoSemPromocao,
+                                      quantidade:
+                                          item.quantidade * ratioRestante,
                                       isServico: item.isServico,
                                       fornecedorNome: item.fornecedorNome,
                                       vendedorId: item.vendedorId,
@@ -10868,9 +11675,7 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                                       opcoesCombo: item.opcoesCombo,
                                       variacoesSelecionadas:
                                           item.variacoesSelecionadas,
-                                      precoTabela: item.precoTabela != null
-                                          ? item.precoTabela! * ratioRestante
-                                          : null,
+                                      precoTabela: item.precoTabela,
                                       baixaProporcional: item.baixaProporcional,
                                       unidadeVenda: item.unidadeVenda,
                                       quantidadeBaixa: item.quantidadeBaixa,
@@ -10928,11 +11733,13 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                               );
                               await dataService.addVendaBalcao(vendaBalcao);
                               debugPrint(
-                                '>>> [Dividir PDV] Venda $numero criada: R\$ ${valorLivre.toStringAsFixed(2)} pago',
+                                '>>> [Dividir PDV] Venda $numero criada: R\$ ${valorLivre.toStringAsFixed(2)} pago '
+                                '(${cron.elapsedMilliseconds} ms)',
                               );
 
-                              // Se tem restante, criar venda pendente e pedido pendente para o que falta
-                              if (restante > 0.01) {
+                              // Se tem restante E o operador escolheu deixar pendente,
+                              // criar venda pendente e pedido pendente para o que falta.
+                              if (restante > 0.01 && deixarRestantePendente) {
                                 final idRestante = uuid.v4();
                                 final numeroRestante = await dataService
                                     .getProximoNumeroVendaSeguro();
@@ -11029,25 +11836,68 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                                 );
                                 await dataService.addPedido(pedidoRestante);
                                 debugPrint(
-                                  '>>> [Dividir PDV] Venda/Pedido restante $numeroRestante criada: R\$ ${restante.toStringAsFixed(2)} pendente (Cliente: $nomeClienteFinal)',
+                                  '>>> [Dividir PDV] Venda/Pedido restante $numeroRestante criada: R\$ ${restante.toStringAsFixed(2)} pendente (Cliente: $nomeClienteFinal) '
+                                  '(${cron.elapsedMilliseconds} ms)',
                                 );
                               }
 
-                              dataService.salvarImediatamente();
+                              // NÃO chamar salvarImediatamente() aqui: o salvamento
+                              // geral reescreve TODA a base local (milhares de produtos)
+                              // e bloqueava a fila do banco — era o que fazia a divisão
+                              // "demorar para lançar". Cada venda/pedido já foi gravado
+                              // sozinho acima e o carrinho é salvo logo abaixo; o flush
+                              // geral continua no salvamento automático de fundo.
 
-                              // Limpar o item pagado do carrinho
-                              _resetarTodaVenda();
-                              if (pageContext.mounted) {
-                                ScaffoldMessenger.of(pageContext).showSnackBar(
-                                  SnackBar(
-                                    content: Text(
-                                      restante > 0.01
-                                          ? 'Venda $numero: R\$ ${valorLivre.toStringAsFixed(2)} pago | Restante R\$ ${restante.toStringAsFixed(2)} pendente'
-                                          : 'Venda $numero criada: R\$ ${valorLivre.toStringAsFixed(2)} pago',
-                                    ),
-                                    backgroundColor: Colors.green,
-                                  ),
+                              if (continuarNoCarrinho) {
+                                // Ajusta o carrinho para o saldo que sobrou.
+                                // As quantidades são reduzidas na mesma proporção
+                                // do valor recebido, mantendo preço unitário.
+                                setState(() {
+                                  for (final item in _carrinho) {
+                                    item.quantidade =
+                                        item.quantidade * ratioRestante;
+                                  }
+                                  _carrinho.removeWhere(
+                                    (item) => item.quantidade <= 0.0001,
+                                  );
+                                  _descontoTotal =
+                                      _descontoTotal * ratioRestante;
+                                });
+                                await _storage.salvarLista(
+                                  _chavePDV(_keyCarrinhoPDV),
+                                  _carrinho,
                                 );
+                                _dividirTotalRecebido += valorLivre;
+                                if (pageContext.mounted) {
+                                  WidgetsBinding.instance.addPostFrameCallback((
+                                    _,
+                                  ) {
+                                    if (mounted) {
+                                      _abrirDialogDividirConta(
+                                        continuarSessao: true,
+                                        modoInicial: 'valor',
+                                        deixarRestantePendenteInicial: false,
+                                      );
+                                    }
+                                  });
+                                }
+                              } else {
+                                // Limpar o item pago do carrinho
+                                _resetarTodaVenda();
+                                if (pageContext.mounted) {
+                                  ScaffoldMessenger.of(
+                                    pageContext,
+                                  ).showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        restante > 0.01
+                                            ? 'Venda $numero: R\$ ${valorLivre.toStringAsFixed(2)} pago | Restante R\$ ${restante.toStringAsFixed(2)} pendente'
+                                            : 'Venda $numero criada: R\$ ${valorLivre.toStringAsFixed(2)} pago',
+                                      ),
+                                      backgroundColor: Colors.green,
+                                    ),
+                                  );
+                                }
                               }
                               // PDV continua aberto para novo atendimento
                             }
@@ -11077,38 +11927,6 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                 if (!isModoValor) ...[
                   ElevatedButton(
                     onPressed: totalFinalPagar > 0.0
-                        ? () async {
-                            Navigator.pop(context);
-                            await _processarDivisaoItens(
-                              dataService,
-                              selecionados,
-                              totalFinalPagar,
-                              descontoProporcional,
-                            );
-                          }
-                        : null,
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: Colors.blueGrey.shade800,
-                      disabledBackgroundColor: Colors.white.withOpacity(0.05),
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 12,
-                      ),
-                    ),
-                    child: const Text(
-                      'ABRIR VENDA (DEIXAR VALOR)',
-                      style: TextStyle(
-                        color: Colors.white70,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 12,
-                      ),
-                    ),
-                  ),
-                  ElevatedButton(
-                    onPressed: totalFinalPagar > 0.0
                         ? () => _pagarParteAgora(
                             dataService,
                             selecionados,
@@ -11128,7 +11946,7 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                       ),
                     ),
                     child: const Text(
-                      'PAGAR AGORA (FINALIZAR)',
+                      'RECEBER ESTA PARTE',
                       style: TextStyle(
                         color: Colors.white,
                         fontWeight: FontWeight.bold,
@@ -11505,6 +12323,7 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
 
     setState(() => _estaFinalizando = true);
     final uuid = const Uuid();
+    final cron = Stopwatch()..start();
 
     try {
       final String numeroOriginal =
@@ -11541,6 +12360,20 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
       final totalRecebido = pagamentosAtualizados
           .where((p) => p.recebido)
           .fold(0.0, (sum, p) => sum + p.valor);
+
+      // Recebimento parcial de mesa/comanda: marca as quantidades pagas e
+      // registra o histórico ANTES de tirar os itens do carrinho. Sem isso a
+      // mesa continuava devendo o valor da parte que já tinha sido recebida.
+      MesaComanda? mesaParcialAtualizada;
+      if (mesaComandaOriginal != null) {
+        mesaParcialAtualizada = _aplicarRecebimentoParcialNaMesa(
+          mesaComandaOriginal,
+          selecionados,
+          pagamentosAtualizados,
+        );
+        await dataService.updateMesaComanda(mesaParcialAtualizada);
+        _mesaComandaVinculada = mesaParcialAtualizada;
+      }
 
       String statusPedido;
       if (totalRecebido >= totalPortion - 0.01) {
@@ -11709,52 +12542,54 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
         if (_carrinho.isEmpty &&
             mesaParaLimparId != null &&
             mesaComandaOriginal != null) {
-          // Registrar pagamentos antes de fechar a mesa
-          final pagamentosExistentes = List<RegistroPagamento>.from(
-            mesaComandaOriginal.historicoPagamentos,
-          );
-          final idsExistentes = pagamentosExistentes.map((p) => p.id).toSet();
-          for (final p in pagamentosAtualizados) {
-            if (p.recebido && p.valor > 0 && !idsExistentes.contains(p.id)) {
-              pagamentosExistentes.add(
-                RegistroPagamento(
-                  id: p.id,
-                  valor: p.valor,
-                  dataPagamento: p.dataRecebimento ?? DateTime.now(),
-                  formaPagamento: p.tipo.nome,
-                  observacao: p.observacao,
-                ),
-              );
-            }
+          // A mesa já recebeu as quantidades e o histórico em
+          // mesaParcialAtualizada; aqui só marcamos como fechada e liberamos.
+          if (mesaParcialAtualizada != null) {
+            dataService.updateMesaComanda(
+              mesaParcialAtualizada.copyWith(status: 'Fechada'),
+            );
           }
-          dataService.updateMesaComanda(
-            mesaComandaOriginal.copyWith(
-              historicoPagamentos: pagamentosExistentes,
-              status: 'Fechada',
-            ),
-          );
           dataService.deleteMesaComanda(mesaParaLimparId);
         }
       });
 
       await _storage.salvarLista(_chavePDV(_keyCarrinhoPDV), _carrinho);
-      dataService.salvarImediatamente();
+      // Mesmo motivo do outro modo de divisão: o salvamento geral da base não
+      // entra no caminho do recebimento. A venda/pedido desta parte já foram
+      // gravados individualmente.
+      debugPrint(
+        '>>> [Dividir-TEMPO] carrinho salvo em ${cron.elapsedMilliseconds} ms',
+      );
 
       final trocoTotal = pagamentosAtualizados
           .where((p) => p.troco != null && p.troco! > 0)
           .fold(0.0, (sum, p) => sum + (p.troco ?? 0));
 
+      _dividirTotalRecebido += totalRecebido;
+
       if (mounted) {
         _tocarSomPDV('notification.mp3', tipo: 'finalizar');
-        _mostrarSucessoVenda(
-          totalPortion,
-          numero,
-          vendaBalcao,
-          troco: trocoTotal,
-          titulo: 'PARTE DA CONTA PAGA!',
-          infoExtra: 'FINALIZADO COM SUCESSO!',
-          voltarAoFechar: _carrinho.isEmpty && mesaParaLimparId != null,
-        );
+        if (_carrinho.isNotEmpty) {
+          // Continua a mesma sessão de divisão: reabre o diálogo já com o
+          // carrinho restante e o acumulado do que foi recebido.
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              _abrirDialogDividirConta(continuarSessao: true);
+            }
+          });
+        } else {
+          _mostrarSucessoVenda(
+            totalPortion,
+            numero,
+            vendaBalcao,
+            troco: trocoTotal,
+            titulo: 'PARTE DA CONTA PAGA!',
+            infoExtra: _dividirTotalRecebido > totalPortion + 0.01
+                ? 'TOTAL RECEBIDO NA DIVISÃO: R\$ ${_dividirTotalRecebido.toStringAsFixed(2)}'
+                : 'FINALIZADO COM SUCESSO!',
+            voltarAoFechar: _carrinho.isEmpty && mesaParaLimparId != null,
+          );
+        }
       }
     } catch (e, stackTrace) {
       debugPrint('>>> ❌ ERRO AO FINALIZAR PARTE: $e\n$stackTrace');
@@ -11769,6 +12604,112 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
     } finally {
       if (mounted) setState(() => _estaFinalizando = false);
     }
+  }
+
+  /// Aplica um recebimento parcial (por itens) na mesa/comanda vinculada.
+  ///
+  /// Marca `quantidadePaga` dos itens escolhidos e soma os pagamentos no
+  /// histórico, para que o saldo pendente da mesa reflita apenas o que ainda
+  /// falta receber. É isso que permite dividir a mesma conta várias vezes.
+  MesaComanda _aplicarRecebimentoParcialNaMesa(
+    MesaComanda mesa,
+    Map<int, double> selecionados,
+    List<PagamentoPedido> pagamentos,
+  ) {
+    final itens = List<ItemMesaComanda>.from(mesa.itens);
+
+    for (final entrada in selecionados.entries) {
+      final qtySelecionada = entrada.value;
+      if (qtySelecionada <= 0) continue;
+      final indiceCarrinho = entrada.key;
+      if (indiceCarrinho < 0 || indiceCarrinho >= _carrinho.length) continue;
+      final itemCarrinho = _carrinho[indiceCarrinho];
+
+      var restante = qtySelecionada;
+      for (var i = 0; i < itens.length && restante > 0.0001; i++) {
+        final itemMesa = itens[i];
+        if (itemMesa.status == StatusItem.cancelado) continue;
+        final combina =
+            itemMesa.id == itemCarrinho.id ||
+            itemMesa.itemId == itemCarrinho.id;
+        if (!combina) continue;
+        final pendente = itemMesa.quantidadePendente;
+        if (pendente <= 0.0001) continue;
+        final aplicar = restante < pendente ? restante : pendente;
+        itens[i] = itemMesa.copyWith(
+          quantidadePaga: itemMesa.quantidadePaga + aplicar,
+        );
+        restante -= aplicar;
+      }
+    }
+
+    final historico = List<RegistroPagamento>.from(mesa.historicoPagamentos);
+    final idsExistentes = historico.map((p) => p.id).toSet();
+    for (final pagamento in pagamentos) {
+      if (!pagamento.recebido || pagamento.valor <= 0) continue;
+      if (idsExistentes.contains(pagamento.id)) continue;
+      historico.add(
+        RegistroPagamento(
+          id: pagamento.id,
+          valor: pagamento.valor,
+          dataPagamento: pagamento.dataRecebimento ?? DateTime.now(),
+          formaPagamento: pagamento.tipo.nome,
+          observacao:
+              pagamento.observacao ?? 'Recebimento parcial via dividir conta',
+        ),
+      );
+    }
+
+    final idsPagos = <String>{...mesa.itensPagos};
+    for (final item in itens) {
+      if (item.status != StatusItem.cancelado && item.estaPago) {
+        idsPagos.add(item.id);
+      }
+    }
+
+    return mesa.copyWith(
+      itens: itens,
+      itensPagos: idsPagos.toList(growable: false),
+      historicoPagamentos: historico,
+    );
+  }
+
+  /// Deixa o que sobrou no carrinho como conta a pagar.
+  ///
+  /// - Balcão: salva o restante como venda/pedido pendente (aparece na aba
+  ///   "Receber" do PDV para ser quitado depois).
+  /// - Mesa/Comanda: o restante continua na própria mesa/comanda, que já é a
+  ///   conta a pagar; apenas limpa a tela local.
+  Future<void> _deixarRestoComoContaPendente(DataService dataService) async {
+    if (_carrinho.isEmpty) return;
+
+    final totalRestante = _totalCarrinho;
+    final mesa = _mesaComandaVinculada;
+
+    if (mesa != null) {
+      final rotulo = '$tipoNome ${mesa.numero}';
+      _resetarTodaVenda();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Restante de R\$ ${totalRestante.toStringAsFixed(2)} mantido em '
+              '$rotulo para pagamento posterior.',
+            ),
+            backgroundColor: Colors.orange,
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+        Navigator.pushReplacement(
+          context,
+          MaterialPageRoute(builder: (_) => ControleMesasComandasPage()),
+        );
+      }
+      return;
+    }
+
+    // Balcão: gera a conta a pagar com todo o restante que está no carrinho.
+    await _salvarVendaPendente(dataService, const <PagamentoPedido>[]);
   }
 
   void _mostrarDialogoTipoImpressaoPedido(BuildContext context, Pedido pedido) {
@@ -12189,6 +13130,59 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
     String? nomeOverride,
     String? numeroOverride,
   }) async {
+    // Teto para emissão de cupom fiscal: se o total desta venda passar do
+    // valor máximo configurado, NÃO emite nada na SEFAZ (nenhum imposto é
+    // gerado). O operador corrige os itens e emite depois.
+    final limiteEmissao = _limiteEmissaoNfce;
+    if (limiteEmissao > 0 && vendaBalcao.valorTotal > limiteEmissao) {
+      final formato = NumberFormat.currency(locale: 'pt_BR', symbol: 'R\$');
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: const Color(0xFF1E1E2E),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+          ),
+          title: Row(
+            children: [
+              const Icon(Icons.block, color: Colors.redAccent),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  'Emissão da NFC-e bloqueada',
+                  style: TextStyle(color: Colors.white, fontSize: 18),
+                ),
+              ),
+            ],
+          ),
+          content: Text(
+            'O total desta venda é ${formato.format(vendaBalcao.valorTotal)}, '
+            'acima do valor máximo permitido para emitir cupom fiscal '
+            '(${formato.format(limiteEmissao)}).\n\n'
+            'Nada foi enviado à SEFAZ. Confira os itens e o valor da venda '
+            'antes de emitir a nota.',
+            style: const TextStyle(
+              color: Colors.white70,
+              fontSize: 14,
+              height: 1.4,
+            ),
+          ),
+          actions: [
+            ElevatedButton(
+              onPressed: () => Navigator.pop(ctx),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.redAccent,
+                foregroundColor: Colors.white,
+              ),
+              child: const Text('ENTENDI'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+
     try {
       // Obter empresa atual
       final authService = Provider.of<AuthService>(context, listen: false);
@@ -12396,7 +13390,42 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
             produtos.add(produto);
             quantidades[produto.id] = item.quantidade.toDouble();
           } catch (e) {
-            debugPrint('Produto não encontrado: ${item.id}');
+            // Lançamentos "Diversos" (e carrinhos antigos) podem ter um id que
+            // não é o de nenhum produto do catálogo. Antes a emissão parava
+            // com "Nenhum produto encontrado na venda". Agora tenta pelo nome
+            // e, no fim, usa o produto genérico "Diversos" com o nome e o
+            // preço que foram realmente vendidos.
+            Produto? produtoItem;
+            try {
+              produtoItem = dataService.produtos.firstWhere(
+                (p) =>
+                    p.nome.toLowerCase() == item.nome.toLowerCase() &&
+                    (p.precoAtual - item.precoUnitario).abs() < 0.01,
+              );
+            } catch (_) {
+              produtoItem = null;
+            }
+            if (produtoItem == null) {
+              try {
+                final base = await dataService.garantirProdutoDiversos();
+                produtoItem = base.copyWith(
+                  id: item.id,
+                  nome: item.nome,
+                  preco: item.precoUnitario,
+                );
+              } catch (_) {
+                produtoItem = null;
+              }
+            }
+            if (produtoItem != null) {
+              produtos.add(produtoItem);
+              quantidades[produtoItem.id] = item.quantidade.toDouble();
+              debugPrint(
+                '>>> [VendaDireta] NFC-e: item "${item.nome}" resolvido pelo nome/Diversos (id ${item.id}).',
+              );
+            } else {
+              debugPrint('Produto não encontrado: ${item.id}');
+            }
           }
         }
       }
@@ -12612,7 +13641,7 @@ class _VendaDiretaPageState extends State<VendaDiretaPage> {
                   SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      '⚠️ NOTA EM CONTINGÊNCIA\nBridge offline. A nota será transmitida automaticamente quando a conexão retornar.',
+                      '⚠️ NOTA EM CONTINGÊNCIA\nA SEFAZ está fora do ar ou o bridge está offline. A nota foi salva e será transmitida automaticamente.',
                       style: TextStyle(
                         color: Colors.black,
                         fontWeight: FontWeight.bold,
@@ -13742,11 +14771,58 @@ recusando a emissão de NFC-e (erro 403).
     bool alertarLimiteLocal = _alertarLimiteGaveta;
     double limiteValorLocal = _limiteGavetaValor;
     double limiteValorVendaLocal = _limiteValorVenda;
+    double limiteEmissaoNfceLocal = _limiteEmissaoNfce;
 
     // Estados locais da balança
     bool balancaAtiva = configBalanca['ativo'] == true;
     String portaSelecionada = configBalanca['porta'] ?? 'COM1';
-    int baudRateSelecionado = configBalanca['baudRate'] ?? 9600;
+    final baudSalvo = configBalanca['baudRate'];
+    int baudRateSelecionado = baudSalvo is num
+        ? baudSalvo.toInt()
+        : (int.tryParse(baudSalvo?.toString() ?? '') ?? 9600);
+    // Uma velocidade gravada fora das opções (1200, por exemplo) faria o
+    // dropdown quebrar por não ter item para o valor inicial.
+    final List<int> baudsOpcoes = [
+      2400,
+      4800,
+      9600,
+      19200,
+      38400,
+      57600,
+      115200,
+    ];
+    if (!baudsOpcoes.contains(baudRateSelecionado)) {
+      baudsOpcoes
+        ..add(baudRateSelecionado)
+        ..sort();
+    }
+    const Map<String, String> protocolosBalanca = {
+      'auto': 'Automático (reconhece o quadro)',
+      'prt2': 'Toledo PRT2',
+      'prt3': 'Toledo PRT3 / Prix 3 Fit',
+      'toledo_a': 'Toledo Protocolo A',
+      'filizola': 'Filizola',
+      'generico': 'Genérico (texto contínuo)',
+    };
+    const Map<String, String> paridadesBalanca = {
+      'None': 'None (sem paridade)',
+      'Even': 'Even (par)',
+      'Odd': 'Odd (ímpar)',
+      'Mark': 'Mark (sempre 1)',
+      'Space': 'Space (sempre 0)',
+    };
+    // Ajustes de linha serial: antes iam sempre 8-N-1 e 3 casas e não havia
+    // onde corrigir para uma balança 7-E-1.
+    String protocoloSelecionado = BalancaService.protocoloNormalizado(
+      (configBalanca['protocolo'] ?? 'auto').toString(),
+    );
+    String paridadeSelecionada = BalancaService.paridadeNormalizada(
+      (configBalanca['paridade'] ?? 'None').toString(),
+    );
+    int dataBitsSelecionado = (configBalanca['dataBits'] as num?)?.toInt() ?? 8;
+    int stopBitsSelecionado = (configBalanca['stopBits'] as num?)?.toInt() ?? 1;
+    int casasDecimaisSelecionado =
+        (configBalanca['casasDecimais'] as num?)?.toInt() ?? 3;
     bool usarMockBalanca = configBalanca['usarMock'] ?? true;
     double pesoMockBalanca = (configBalanca['pesoMock'] ?? 1.500).toDouble();
     String diretorioToledo = configBalanca['diretorioToledo'];
@@ -13786,6 +14862,12 @@ recusando a emissão de NFC-e (erro 403).
         TextEditingController(
           text: limiteValorVendaLocal > 0
               ? limiteValorVendaLocal.toStringAsFixed(2).replaceAll('.', ',')
+              : '',
+        );
+    final TextEditingController limiteEmissaoNfceController =
+        TextEditingController(
+          text: limiteEmissaoNfceLocal > 0
+              ? limiteEmissaoNfceLocal.toStringAsFixed(2).replaceAll('.', ',')
               : '',
         );
 
@@ -14315,6 +15397,99 @@ recusando a emissão de NFC-e (erro 403).
                     ),
                     const SizedBox(height: 12),
                     Container(
+                      decoration: BoxDecoration(
+                        color: Colors.white.withOpacity(0.03),
+                        borderRadius: BorderRadius.circular(15),
+                        border: Border.all(
+                          color: limiteEmissaoNfceLocal > 0
+                              ? Colors.deepOrangeAccent.withOpacity(0.4)
+                              : Colors.white.withOpacity(0.05),
+                        ),
+                      ),
+                      child: Column(
+                        children: [
+                          SwitchListTile(
+                            title: const Text(
+                              'Valor Máximo do Cupom Fiscal (NFC-e)',
+                              style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 14,
+                              ),
+                            ),
+                            subtitle: const Text(
+                              'Bloqueia a emissão da NFC-e quando o total da venda passar deste valor, para um valor lançado errado não gerar imposto ao cliente.',
+                              style: TextStyle(
+                                color: Colors.white54,
+                                fontSize: 11,
+                              ),
+                            ),
+                            value: limiteEmissaoNfceLocal > 0,
+                            activeColor: Colors.deepOrangeAccent,
+                            activeTrackColor: Colors.deepOrangeAccent
+                                .withOpacity(0.3),
+                            inactiveThumbColor: Colors.grey,
+                            inactiveTrackColor: Colors.white10,
+                            onChanged: (value) {
+                              setDialogState(() {
+                                if (value && limiteEmissaoNfceLocal <= 0) {
+                                  limiteEmissaoNfceLocal = 5000.0;
+                                  limiteEmissaoNfceController.text = '5000,00';
+                                } else if (!value) {
+                                  limiteEmissaoNfceLocal = 0;
+                                  limiteEmissaoNfceController.text = '';
+                                }
+                              });
+                            },
+                          ),
+                          if (limiteEmissaoNfceLocal > 0) ...[
+                            const Divider(color: Colors.white10, height: 1),
+                            Padding(
+                              padding: const EdgeInsets.all(16.0),
+                              child: TextFormField(
+                                controller: limiteEmissaoNfceController,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 14,
+                                ),
+                                keyboardType:
+                                    const TextInputType.numberWithOptions(
+                                      decimal: true,
+                                    ),
+                                decoration: const InputDecoration(
+                                  labelText: 'Valor máximo por NFC-e (R\$)',
+                                  labelStyle: TextStyle(
+                                    color: Colors.deepOrangeAccent,
+                                    fontSize: 12,
+                                  ),
+                                  enabledBorder: OutlineInputBorder(
+                                    borderSide: BorderSide(
+                                      color: Colors.white10,
+                                    ),
+                                  ),
+                                  focusedBorder: OutlineInputBorder(
+                                    borderSide: BorderSide(
+                                      color: Colors.deepOrangeAccent,
+                                    ),
+                                  ),
+                                  prefixText: 'R\$ ',
+                                  prefixStyle: TextStyle(color: Colors.white70),
+                                ),
+                                onChanged: (val) {
+                                  final clean = val
+                                      .replaceAll('.', '')
+                                      .replaceAll(',', '.');
+                                  final valDouble = double.tryParse(clean);
+                                  limiteEmissaoNfceLocal = valDouble ?? 0;
+                                },
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Container(
                       padding: const EdgeInsets.symmetric(
                         horizontal: 16,
                         vertical: 8,
@@ -14668,14 +15843,7 @@ recusando a emissão de NFC-e (erro 403).
                                             ),
                                           ),
                                           items:
-                                              [
-                                                    2400,
-                                                    4800,
-                                                    9600,
-                                                    19200,
-                                                    38400,
-                                                    115200,
-                                                  ]
+                                              baudsOpcoes
                                                   .map(
                                                     (b) => DropdownMenuItem(
                                                       value: b,
@@ -14693,6 +15861,281 @@ recusando a emissão de NFC-e (erro 403).
                                         ),
                                       ),
                                     ],
+                                  ),
+                                  const SizedBox(height: 12),
+                                  DropdownButtonFormField<String>(
+                                    key: ValueKey(
+                                      'balanca-protocolo-$protocoloSelecionado',
+                                    ),
+                                    initialValue: protocoloSelecionado,
+                                    dropdownColor: const Color(0xFF1E1E2E),
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13,
+                                    ),
+                                    decoration: InputDecoration(
+                                      labelText: 'Protocolo de pesagem',
+                                      labelStyle: const TextStyle(
+                                        color: Colors.tealAccent,
+                                        fontSize: 12,
+                                      ),
+                                      enabledBorder: OutlineInputBorder(
+                                        borderSide: BorderSide(
+                                          color: Colors.white10,
+                                        ),
+                                      ),
+                                      focusedBorder: OutlineInputBorder(
+                                        borderSide: BorderSide(
+                                          color: Colors.tealAccent,
+                                        ),
+                                      ),
+                                    ),
+                                    items: protocolosBalanca.entries
+                                        .map(
+                                          (e) => DropdownMenuItem(
+                                            value: e.key,
+                                            child: Text(e.value),
+                                          ),
+                                        )
+                                        .toList(),
+                                    onChanged: (val) {
+                                      if (val == null) return;
+                                      setDialogState(() {
+                                        protocoloSelecionado = val;
+                                        // Trocar o protocolo traz o preset de
+                                        // série dele; ainda dá para ajustar
+                                        // cada campo depois.
+                                        final preset =
+                                            BalancaService.presetSerie(val);
+                                        dataBitsSelecionado =
+                                            preset['dataBits'] as int;
+                                        paridadeSelecionada =
+                                            preset['paridade'] as String;
+                                        stopBitsSelecionado =
+                                            preset['stopBits'] as int;
+                                        casasDecimaisSelecionado =
+                                            preset['casasDecimais'] as int;
+                                      });
+                                    },
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: DropdownButtonFormField<String>(
+                                          key: ValueKey(
+                                            'balanca-paridade-$paridadeSelecionada',
+                                          ),
+                                          initialValue: paridadeSelecionada,
+                                          dropdownColor: const Color(
+                                            0xFF1E1E2E,
+                                          ),
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 13,
+                                          ),
+                                          decoration: InputDecoration(
+                                            labelText: 'Paridade',
+                                            labelStyle: const TextStyle(
+                                              color: Colors.tealAccent,
+                                              fontSize: 12,
+                                            ),
+                                            enabledBorder: OutlineInputBorder(
+                                              borderSide: BorderSide(
+                                                color: Colors.white10,
+                                              ),
+                                            ),
+                                            focusedBorder: OutlineInputBorder(
+                                              borderSide: BorderSide(
+                                                color: Colors.tealAccent,
+                                              ),
+                                            ),
+                                          ),
+                                          items: paridadesBalanca.entries
+                                              .map(
+                                                (e) => DropdownMenuItem(
+                                                  value: e.key,
+                                                  child: Text(e.value),
+                                                ),
+                                              )
+                                              .toList(),
+                                          onChanged: (val) {
+                                            if (val != null) {
+                                              setDialogState(
+                                                () => paridadeSelecionada = val,
+                                              );
+                                            }
+                                          },
+                                        ),
+                                      ),
+                                      const SizedBox(width: 12),
+                                      Expanded(
+                                        child: DropdownButtonFormField<int>(
+                                          key: ValueKey(
+                                            'balanca-databits-$dataBitsSelecionado',
+                                          ),
+                                          initialValue: dataBitsSelecionado,
+                                          dropdownColor: const Color(
+                                            0xFF1E1E2E,
+                                          ),
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 13,
+                                          ),
+                                          decoration: InputDecoration(
+                                            labelText: 'Bits de dados',
+                                            labelStyle: const TextStyle(
+                                              color: Colors.tealAccent,
+                                              fontSize: 12,
+                                            ),
+                                            enabledBorder: OutlineInputBorder(
+                                              borderSide: BorderSide(
+                                                color: Colors.white10,
+                                              ),
+                                            ),
+                                            focusedBorder: OutlineInputBorder(
+                                              borderSide: BorderSide(
+                                                color: Colors.tealAccent,
+                                              ),
+                                            ),
+                                          ),
+                                          items: const [7, 8]
+                                              .map(
+                                                (b) => DropdownMenuItem(
+                                                  value: b,
+                                                  child: Text('$b bits'),
+                                                ),
+                                              )
+                                              .toList(),
+                                          onChanged: (val) {
+                                            if (val != null) {
+                                              setDialogState(
+                                                () =>
+                                                    dataBitsSelecionado = val,
+                                              );
+                                            }
+                                          },
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: DropdownButtonFormField<int>(
+                                          key: ValueKey(
+                                            'balanca-stopbits-$stopBitsSelecionado',
+                                          ),
+                                          initialValue: stopBitsSelecionado,
+                                          dropdownColor: const Color(
+                                            0xFF1E1E2E,
+                                          ),
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 13,
+                                          ),
+                                          decoration: InputDecoration(
+                                            labelText: 'Stop bits',
+                                            labelStyle: const TextStyle(
+                                              color: Colors.tealAccent,
+                                              fontSize: 12,
+                                            ),
+                                            enabledBorder: OutlineInputBorder(
+                                              borderSide: BorderSide(
+                                                color: Colors.white10,
+                                              ),
+                                            ),
+                                            focusedBorder: OutlineInputBorder(
+                                              borderSide: BorderSide(
+                                                color: Colors.tealAccent,
+                                              ),
+                                            ),
+                                          ),
+                                          items: const [1, 2]
+                                              .map(
+                                                (s) => DropdownMenuItem(
+                                                  value: s,
+                                                  child: Text('$s'),
+                                                ),
+                                              )
+                                              .toList(),
+                                          onChanged: (val) {
+                                            if (val != null) {
+                                              setDialogState(
+                                                () =>
+                                                    stopBitsSelecionado = val,
+                                              );
+                                            }
+                                          },
+                                        ),
+                                      ),
+                                      const SizedBox(width: 12),
+                                      Expanded(
+                                        child: DropdownButtonFormField<int>(
+                                          key: ValueKey(
+                                            'balanca-casas-$casasDecimaisSelecionado',
+                                          ),
+                                          initialValue:
+                                              casasDecimaisSelecionado,
+                                          dropdownColor: const Color(
+                                            0xFF1E1E2E,
+                                          ),
+                                          style: const TextStyle(
+                                            color: Colors.white,
+                                            fontSize: 13,
+                                          ),
+                                          decoration: InputDecoration(
+                                            labelText: 'Casas decimais',
+                                            labelStyle: const TextStyle(
+                                              color: Colors.tealAccent,
+                                              fontSize: 12,
+                                            ),
+                                            enabledBorder: OutlineInputBorder(
+                                              borderSide: BorderSide(
+                                                color: Colors.white10,
+                                              ),
+                                            ),
+                                            focusedBorder: OutlineInputBorder(
+                                              borderSide: BorderSide(
+                                                color: Colors.tealAccent,
+                                              ),
+                                            ),
+                                          ),
+                                          items: const [0, 1, 2, 3]
+                                              .map(
+                                                (c) => DropdownMenuItem(
+                                                  value: c,
+                                                  child: Text(
+                                                    c == 0
+                                                        ? '0 (gramas)'
+                                                        : '$c',
+                                                  ),
+                                                ),
+                                              )
+                                              .toList(),
+                                          onChanged: (val) {
+                                            if (val != null) {
+                                              setDialogState(
+                                                () => casasDecimaisSelecionado =
+                                                    val,
+                                              );
+                                            }
+                                          },
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 6),
+                                  const Align(
+                                    alignment: Alignment.centerLeft,
+                                    child: Text(
+                                      'Precisa ser igual ao que está configurado na balança. Casas decimais: com 3, o quadro "01540" vira 1,540 kg.',
+                                      style: TextStyle(
+                                        color: Colors.white38,
+                                        fontSize: 11,
+                                      ),
+                                    ),
                                   ),
                                   const SizedBox(height: 12),
                                   SwitchListTile(
@@ -14724,7 +16167,8 @@ recusando a emissão de NFC-e (erro 403).
                                         usarMockBalanca = value;
                                       });
                                       final cfg = Map<String, dynamic>.from(
-                                        await balancaService.obterConfiguracao(),
+                                        await balancaService
+                                            .obterConfiguracao(),
                                       );
                                       cfg['ativo'] = balancaAtiva;
                                       cfg['porta'] = portaSelecionada;
@@ -14750,8 +16194,7 @@ recusando a emissão de NFC-e (erro 403).
                                                     ? Colors.orangeAccent
                                                     : Colors.tealAccent)
                                               : Colors.redAccent,
-                                          behavior:
-                                              SnackBarBehavior.floating,
+                                          behavior: SnackBarBehavior.floating,
                                         ),
                                       );
                                     },
@@ -14936,8 +16379,14 @@ recusando a emissão de NFC-e (erro 403).
                                   ) ??
                                   0;
 
-                              // Salva temporariamente para exportação consistente
-                              final tempConfig = {
+                              // Salva temporariamente para exportação
+                              // consistente. Parte da configuração JÁ gravada
+                              // para não perder protocolo de pesagem,
+                              // casas decimais, ENQ, DTR/RTS etc.
+                              final tempConfig = Map<String, dynamic>.from(
+                                await balancaService.obterConfiguracao(),
+                              );
+                              tempConfig.addAll({
                                 'ativo': balancaAtiva,
                                 'porta': portaSelecionada,
                                 'baudRate': baudRateSelecionado,
@@ -14946,7 +16395,7 @@ recusando a emissão de NFC-e (erro 403).
                                 'diretorioToledo': dir,
                                 'deptoToledo': depto,
                                 'validadeToledoDias': validade,
-                              };
+                              });
                               await balancaService.salvarConfiguracao(
                                 tempConfig,
                               );
@@ -15044,6 +16493,7 @@ recusando a emissão de NFC-e (erro 403).
                       habilitarMesasComandasLocal;
                   config['habilitarCozinha'] = habilitarCozinhaLocal;
                   config['limiteAvisoValorVenda'] = limiteValorVendaLocal;
+                  config['limiteEmissaoNfceValor'] = limiteEmissaoNfceLocal;
 
                   final novaEmpresa = empresa.copyWith(configuracoes: config);
                   await authService.atualizarEmpresa(novaEmpresa);
@@ -15065,20 +16515,31 @@ recusando a emissão de NFC-e (erro 403).
                       : deptoToledoController.text.trim();
                   final validade =
                       int.tryParse(validadeToledoController.text.trim()) ?? 0;
-                  final novaConfigBalanca = {
+                  // Parte da configuração já gravada: este diálogo não tem
+                  // todos os campos da balança (protocolo de pesagem,
+                  // casas decimais, ENQ, DTR/RTS) e reescrever o mapa do zero
+                  // apagava essas escolhas feitas em "Periféricos do Terminal".
+                  final novaConfigBalanca = Map<String, dynamic>.from(
+                    await balancaService.obterConfiguracao(),
+                  );
+                  novaConfigBalanca.addAll({
                     'ativo': balancaAtiva,
                     'porta': portaSelecionada,
                     'baudRate': baudRateSelecionado,
-                    'dataBits': 8,
-                    'paridade': 'None',
-                    'stopBits': 1,
+                    'protocolo': protocoloSelecionado,
+                    'paridade': paridadeSelecionada,
+                    'dataBits': dataBitsSelecionado,
+                    'stopBits': stopBitsSelecionado,
+                    'casasDecimais': casasDecimaisSelecionado,
                     'usarMock': usarMockBalanca,
                     'pesoMock': pesoMockBalanca,
                     'diretorioToledo': dirToledoController.text.trim(),
                     'deptoToledo': depto,
                     'validadeToledoDias': validade,
-                  };
-                  await balancaService.salvarConfiguracao(novaConfigBalanca);
+                  });
+                  await balancaService.salvarConfiguracao(
+                    novaConfigBalanca,
+                  );
 
                   // Salvar se som está ativo (chave POR EMPRESA — a leitura em
                   // _carregarPreferencias usa _chavePDV; gravar na chave crua
@@ -15112,6 +16573,10 @@ recusando a emissão de NFC-e (erro 403).
                     _chavePDV(_keyLimiteValorVenda),
                     limiteValorVendaLocal,
                   );
+                  await _storage.salvar(
+                    _chavePDV(_keyLimiteEmissaoNfce),
+                    limiteEmissaoNfceLocal,
+                  );
 
                   // Atualizar o estado da própria VendaDiretaPage
                   if (mounted) {
@@ -15123,6 +16588,7 @@ recusando a emissão de NFC-e (erro 403).
                       _alertarLimiteGaveta = alertarLimiteLocal;
                       _limiteGavetaValor = limiteValorLocal;
                       _limiteValorVenda = limiteValorVendaLocal;
+                      _limiteEmissaoNfce = limiteEmissaoNfceLocal;
                       _habilitarMesasComandas = habilitarMesasComandasLocal;
                       _habilitarCozinha = habilitarCozinhaLocal;
                     });
@@ -15279,8 +16745,7 @@ recusando a emissão de NFC-e (erro 403).
       setState(() {
         _taxaEntrega = valorZona;
         _taxaBairroSelecionada = zonaBairro['id'] as String?;
-        _infoCalculoTaxa =
-            'Automática por bairro ($origemZona): ${end.bairro}';
+        _infoCalculoTaxa = 'Automática por bairro ($origemZona): ${end.bairro}';
         _calculandoTaxa = false;
       });
       taxaController.text = valorZona.toStringAsFixed(2);
@@ -15473,7 +16938,6 @@ recusando a emissão de NFC-e (erro 403).
               );
             });
           }
-
 
           // Combinar endereços da lista com o endereço principal se este estiver preenchido
           final List<EnderecoCliente> enderecos = [];
@@ -15903,9 +17367,7 @@ recusando a emissão de NFC-e (erro 403).
                                   borderRadius: BorderRadius.circular(10),
                                 ),
                                 enabledBorder: const OutlineInputBorder(
-                                  borderSide: BorderSide(
-                                    color: Colors.white10,
-                                  ),
+                                  borderSide: BorderSide(color: Colors.white10),
                                 ),
                                 focusedBorder: const OutlineInputBorder(
                                   borderSide: BorderSide(
@@ -15952,9 +17414,7 @@ recusando a emissão de NFC-e (erro 403).
                                       'Taxa do bairro ($origem): '
                                       '${escolhida['bairro']}';
                                 });
-                                taxaController.text = valor.toStringAsFixed(
-                                  2,
-                                );
+                                taxaController.text = valor.toStringAsFixed(2);
                                 setDialogState(() {});
                               },
                             ),
@@ -18133,11 +19593,36 @@ recusando a emissão de NFC-e (erro 403).
                         _buildCategorias(categorias),
                         // Área de produtos
                         Expanded(
-                          child: _termoBusca.isNotEmpty
-                              ? (itensEncontrados.isEmpty
-                                    ? _buildNenhumResultado()
-                                    : _buildGridItens(itensEncontrados))
-                              : _buildGridProdutos(produtosCategoria),
+                          child: Stack(
+                            children: [
+                              // Marca da loja no centro do PDV: sem fundo,
+                              // pequena e forte, atrás dos produtos e sem
+                              // toque (o IgnorePointer garante que nunca rouba
+                              // clique nem scroll da lista). Quando a área está
+                              // vazia ela some daqui, porque aí aparece no
+                              // próprio aviso "Pronto para vender!".
+                              if (_termoBusca.isNotEmpty
+                                  ? itensEncontrados.isNotEmpty
+                                  : produtosCategoria.isNotEmpty)
+                                Positioned.fill(
+                                  child: Center(
+                                    child: _MarcaExodoCentro(
+                                      isDark:
+                                          Theme.of(context).brightness ==
+                                          Brightness.dark,
+                                      apagada: true,
+                                    ),
+                                  ),
+                                ),
+                              Positioned.fill(
+                                child: _termoBusca.isNotEmpty
+                                    ? (itensEncontrados.isEmpty
+                                          ? _buildNenhumResultado()
+                                          : _buildGridItens(itensEncontrados))
+                                    : _buildGridProdutos(produtosCategoria),
+                              ),
+                            ],
+                          ),
                         ),
                       ],
                     ),
@@ -19437,7 +20922,9 @@ recusando a emissão de NFC-e (erro 403).
                     _buildBotaoOrdenacao(dataService),
                   ],
                 ),
-                if (habilitarMesasComandas || habilitarCozinha || actionButtons != null) ...[
+                if (habilitarMesasComandas ||
+                    habilitarCozinha ||
+                    actionButtons != null) ...[
                   const SizedBox(height: 6),
                   SingleChildScrollView(
                     scrollDirection: Axis.horizontal,
@@ -19750,29 +21237,130 @@ recusando a emissão de NFC-e (erro 403).
                   if (delta != 0) _rolarCategorias(delta > 0 ? 1 : -1);
                 },
                 child: ListView.builder(
-                controller: _categoriasScrollController,
-                scrollDirection: Axis.horizontal,
-                physics: const BouncingScrollPhysics(),
-                itemCount: categorias.length + 1,
-                itemBuilder: (context, index) {
-                  if (index == 0) {
-                    // Botão "Todos": destaca apenas quando selecionado explicitamente.
-                    // Estado limpo (null) = nenhuma categoria selecionada (grade vazia até escolher).
-                    final isActive = _categoriaAtiva == 'Todos';
+                  controller: _categoriasScrollController,
+                  scrollDirection: Axis.horizontal,
+                  physics: const BouncingScrollPhysics(),
+                  itemCount: categorias.length + 1,
+                  itemBuilder: (context, index) {
+                    if (index == 0) {
+                      // Botão "Todos": destaca apenas quando selecionado explicitamente.
+                      // Estado limpo (null) = nenhuma categoria selecionada (grade vazia até escolher).
+                      final isActive = _categoriaAtiva == 'Todos';
+                      final isSelected =
+                          _focoNasCategorias && _categoriaSelectedIndex == 0;
+                      return MouseRegion(
+                        onEnter: (_) => _mostrarGrupoPorHover('Todos', 0),
+                        child: GestureDetector(
+                          onTap: () {
+                            // "Todos" é o estado neutro: mostra o catálogo
+                            // inteiro e limpa a busca.
+                            setState(() {
+                              _categoriaAtiva = 'Todos';
+                              _termoBusca = '';
+                              _buscaController.clear();
+                              _focoNasCategorias = true;
+                              _categoriaSelectedIndex = 0;
+                              _gridSelectedIndex = -1;
+                              _focoNoCarrinho = false;
+                            });
+                            _buscaFocusNode.requestFocus();
+                          },
+                          child: Container(
+                            margin: const EdgeInsets.only(right: 8),
+                            padding: EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: isSmallHeight ? 6 : 10,
+                            ),
+                            decoration: BoxDecoration(
+                              gradient: isActive
+                                  ? LinearGradient(
+                                      colors: [
+                                        Colors.blue.shade600,
+                                        Colors.blue.shade400,
+                                      ],
+                                    )
+                                  : null,
+                              color: isActive ? null : const Color(0xFF1E1E2E),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: isSelected
+                                    ? Colors.cyanAccent
+                                    : (isActive
+                                          ? Colors.blue
+                                          : (isDark
+                                                ? Colors.white.withOpacity(0.1)
+                                                : Colors.black12)),
+                                width: isSelected ? 3 : 1,
+                              ),
+                              boxShadow: isSelected
+                                  ? [
+                                      BoxShadow(
+                                        color: Colors.cyanAccent.withOpacity(
+                                          0.3,
+                                        ),
+                                        blurRadius: 10,
+                                      ),
+                                    ]
+                                  : (isActive
+                                        ? [
+                                            BoxShadow(
+                                              color: Colors.blue.withOpacity(
+                                                0.3,
+                                              ),
+                                              blurRadius: 8,
+                                              offset: const Offset(0, 2),
+                                            ),
+                                          ]
+                                        : null),
+                            ),
+                            alignment: Alignment.center,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.apps_rounded,
+                                  color: isActive
+                                      ? Colors.white
+                                      : Colors.white60,
+                                  size: 16,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  'Todos',
+                                  style: TextStyle(
+                                    color: isActive
+                                        ? Colors.white
+                                        : Colors.white70,
+                                    fontWeight: isActive
+                                        ? FontWeight.bold
+                                        : FontWeight.w500,
+                                    fontSize: 13,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    }
+
+                    final categoria = categorias[index - 1];
+                    final isActive = _categoriaAtiva == categoria;
                     final isSelected =
-                        _focoNasCategorias && _categoriaSelectedIndex == 0;
+                        _focoNasCategorias && _categoriaSelectedIndex == index;
                     return MouseRegion(
-                      onEnter: (_) => _mostrarGrupoPorHover('Todos', 0),
+                      onEnter: (_) => _mostrarGrupoPorHover(categoria, index),
                       child: GestureDetector(
                         onTap: () {
-                          // "Todos" é o estado neutro: mostra o catálogo
-                          // inteiro e limpa a busca.
+                          // Clicar no grupo que já está ativo DESMARCA: volta
+                          // para "Todos" e a grade mostra o catálogo inteiro.
+                          final desmarcando = _categoriaAtiva == categoria;
                           setState(() {
-                            _categoriaAtiva = 'Todos';
+                            _categoriaAtiva = desmarcando ? 'Todos' : categoria;
                             _termoBusca = '';
                             _buscaController.clear();
                             _focoNasCategorias = true;
-                            _categoriaSelectedIndex = 0;
+                            _categoriaSelectedIndex = desmarcando ? 0 : index;
                             _gridSelectedIndex = -1;
                             _focoNoCarrinho = false;
                           });
@@ -19788,8 +21376,8 @@ recusando a emissão de NFC-e (erro 403).
                             gradient: isActive
                                 ? LinearGradient(
                                     colors: [
-                                      Colors.blue.shade600,
-                                      Colors.blue.shade400,
+                                      Colors.purple.shade600,
+                                      Colors.purple.shade400,
                                     ],
                                   )
                                 : null,
@@ -19799,10 +21387,8 @@ recusando a emissão de NFC-e (erro 403).
                               color: isSelected
                                   ? Colors.cyanAccent
                                   : (isActive
-                                        ? Colors.blue
-                                        : (isDark
-                                              ? Colors.white.withOpacity(0.1)
-                                              : Colors.black12)),
+                                        ? Colors.purple
+                                        : Colors.white.withOpacity(0.1)),
                               width: isSelected ? 3 : 1,
                             ),
                             boxShadow: isSelected
@@ -19815,7 +21401,9 @@ recusando a emissão de NFC-e (erro 403).
                                 : (isActive
                                       ? [
                                           BoxShadow(
-                                            color: Colors.blue.withOpacity(0.3),
+                                            color: Colors.purple.withOpacity(
+                                              0.3,
+                                            ),
                                             blurRadius: 8,
                                             offset: const Offset(0, 2),
                                           ),
@@ -19823,114 +21411,21 @@ recusando a emissão de NFC-e (erro 403).
                                       : null),
                           ),
                           alignment: Alignment.center,
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.apps_rounded,
-                                color: isActive ? Colors.white : Colors.white60,
-                                size: 16,
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                'Todos',
-                                style: TextStyle(
-                                  color: isActive
-                                      ? Colors.white
-                                      : Colors.white70,
-                                  fontWeight: isActive
-                                      ? FontWeight.bold
-                                      : FontWeight.w500,
-                                  fontSize: 13,
-                                ),
-                              ),
-                            ],
+                          child: Text(
+                            categoria,
+                            style: TextStyle(
+                              color: isActive ? Colors.white : Colors.white70,
+                              fontWeight: isActive
+                                  ? FontWeight.bold
+                                  : FontWeight.w500,
+                              fontSize: 13,
+                            ),
                           ),
                         ),
                       ),
                     );
-                  }
-
-                  final categoria = categorias[index - 1];
-                  final isActive = _categoriaAtiva == categoria;
-                  final isSelected =
-                      _focoNasCategorias && _categoriaSelectedIndex == index;
-                  return MouseRegion(
-                    onEnter: (_) => _mostrarGrupoPorHover(categoria, index),
-                    child: GestureDetector(
-                      onTap: () {
-                        // Clicar no grupo que já está ativo DESMARCA: volta
-                        // para "Todos" e a grade mostra o catálogo inteiro.
-                        final desmarcando = _categoriaAtiva == categoria;
-                        setState(() {
-                          _categoriaAtiva = desmarcando ? 'Todos' : categoria;
-                          _termoBusca = '';
-                          _buscaController.clear();
-                          _focoNasCategorias = true;
-                          _categoriaSelectedIndex = desmarcando ? 0 : index;
-                          _gridSelectedIndex = -1;
-                          _focoNoCarrinho = false;
-                        });
-                        _buscaFocusNode.requestFocus();
-                      },
-                      child: Container(
-                        margin: const EdgeInsets.only(right: 8),
-                        padding: EdgeInsets.symmetric(
-                          horizontal: 16,
-                          vertical: isSmallHeight ? 6 : 10,
-                        ),
-                        decoration: BoxDecoration(
-                          gradient: isActive
-                              ? LinearGradient(
-                                  colors: [
-                                    Colors.purple.shade600,
-                                    Colors.purple.shade400,
-                                  ],
-                                )
-                              : null,
-                          color: isActive ? null : const Color(0xFF1E1E2E),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(
-                            color: isSelected
-                                ? Colors.cyanAccent
-                                : (isActive
-                                      ? Colors.purple
-                                      : Colors.white.withOpacity(0.1)),
-                            width: isSelected ? 3 : 1,
-                          ),
-                          boxShadow: isSelected
-                              ? [
-                                  BoxShadow(
-                                    color: Colors.cyanAccent.withOpacity(0.3),
-                                    blurRadius: 10,
-                                  ),
-                                ]
-                              : (isActive
-                                    ? [
-                                        BoxShadow(
-                                          color: Colors.purple.withOpacity(0.3),
-                                          blurRadius: 8,
-                                          offset: const Offset(0, 2),
-                                        ),
-                                      ]
-                                    : null),
-                        ),
-                        alignment: Alignment.center,
-                        child: Text(
-                          categoria,
-                          style: TextStyle(
-                            color: isActive ? Colors.white : Colors.white70,
-                            fontWeight: isActive
-                                ? FontWeight.bold
-                                : FontWeight.w500,
-                            fontSize: 13,
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              ),
+                  },
+                ),
               ),
             ),
           ),
@@ -21256,14 +22751,28 @@ recusando a emissão de NFC-e (erro 403).
               : 'Diversos $descLimpa')
         : 'Diversos R\$ ${preco.toStringAsFixed(2)}';
 
+    // Produto do catálogo que representa esta linha. O id dele vira o id do
+    // item no carrinho — é por esse id que a emissão da NFC-e encontra o
+    // produto. Antes o id era "idDiversos-timestamp" e a nota fiscal era
+    // bloqueada com "Nenhum produto encontrado na venda".
+    Produto produtoDaLinha = produtoDiversos;
+
     // Cadastrar produto automaticamente no catálogo de produtos do sistema
     try {
-      final jaExiste = dataService.produtos.any(
-        (p) =>
-            p.nome.toLowerCase() == nomeFormatado.toLowerCase() &&
-            (p.precoAtual - preco).abs() < 0.01,
-      );
-      if (!jaExiste) {
+      Produto? jaExiste;
+      try {
+        jaExiste = dataService.produtos.firstWhere(
+          (p) =>
+              p.nome.toLowerCase() == nomeFormatado.toLowerCase() &&
+              (p.precoAtual - preco).abs() < 0.01,
+        );
+      } catch (_) {
+        jaExiste = null;
+      }
+
+      if (jaExiste != null) {
+        produtoDaLinha = jaExiste;
+      } else {
         final timestampStr = DateTime.now().millisecondsSinceEpoch.toString();
         final codigoNovo =
             'DIV-${timestampStr.substring(timestampStr.length - 4)}';
@@ -21281,6 +22790,7 @@ recusando a emissão de NFC-e (erro 403).
           updatedAt: DateTime.now(),
         );
         await dataService.addProduto(novoProduto);
+        produtoDaLinha = novoProduto;
         debugPrint(
           '>>> [Diversos] ✅ Produto "$nomeFormatado" (R\$ ${preco.toStringAsFixed(2)}) cadastrado automaticamente no catálogo!',
         );
@@ -21289,8 +22799,8 @@ recusando a emissão de NFC-e (erro 403).
       debugPrint('>>> [Diversos] Erro ao cadastrar produto automático: $e');
     }
 
-    // Adicionar ao carrinho
-    final id = '${produtoDiversos.id}-${DateTime.now().millisecondsSinceEpoch}';
+    // Adicionar ao carrinho (as linhas continuam sendo juntadas pelo nome)
+    final id = produtoDaLinha.id;
     final nome = nomeFormatado;
 
     final index = _carrinho.indexWhere((c) => c.nome == nome);
@@ -21412,10 +22922,8 @@ recusando a emissão de NFC-e (erro 403).
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(
-              Icons.search_rounded,
-              size: 64,
-              color: Colors.white.withOpacity(0.1),
+            _MarcaExodoCentro(
+              isDark: Theme.of(context).brightness == Brightness.dark,
             ),
             const SizedBox(height: 16),
             Text(
@@ -22274,14 +23782,6 @@ recusando a emissão de NFC-e (erro 403).
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      Icon(
-                        Icons.shopping_cart_outlined,
-                        size: 64,
-                        color: isDark
-                            ? Colors.white.withOpacity(0.15)
-                            : Colors.black26,
-                      ),
-                      const SizedBox(height: 16),
                       Text(
                         'Carrinho vazio',
                         style: TextStyle(
@@ -22736,9 +24236,12 @@ recusando a emissão de NFC-e (erro 403).
                           ),
                         ),
                         const SizedBox(height: 8),
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
+                        Wrap(
+                          alignment: WrapAlignment.center,
+                          spacing: 8,
+                          runSpacing: 6,
                           children: [
+                            _chipAdicionarAComanda(),
                             if (_descontoTotal == 0) ...[
                               GestureDetector(
                                 onTap: () => _aplicarDescontoTotal(),
@@ -23092,6 +24595,11 @@ recusando a emissão de NFC-e (erro 403).
         _cartSelectedIndex = -1;
         if (!searchFocused) _atalhosFocusNode.requestFocus();
       });
+      return true;
+    }
+    // F5 - Lançar os itens do carrinho numa comanda/mesa (não fecha a venda).
+    if (key == LogicalKeyboardKey.f5) {
+      if (_carrinho.isNotEmpty) _enviarCarrinhoParaComanda();
       return true;
     }
     if (key == LogicalKeyboardKey.f6) {
@@ -24924,9 +26432,7 @@ class _SeletorClienteWidgetState extends State<_SeletorClienteWidget> {
       context: context,
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF1E1E2E),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(20),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         title: Row(
           children: [
             Container(
@@ -25890,13 +27396,14 @@ class _DialogPagamentoPDVState extends State<_DialogPagamentoPDV> {
 
     final valorFocusNode = FocusNode();
     final valorController = TextEditingController(
-      text: (pagamentoExistente != null
-              ? (ehFiado
-                    ? pagamentoExistente.valor -
-                          (pagamentoExistente.acrescimo ?? 0.0)
-                    : pagamentoExistente.valor)
-              : (valorBaseSugerido > 0 ? valorBaseSugerido : 0.0))
-          .toStringAsFixed(2),
+      text:
+          (pagamentoExistente != null
+                  ? (ehFiado
+                        ? pagamentoExistente.valor -
+                              (pagamentoExistente.acrescimo ?? 0.0)
+                        : pagamentoExistente.valor)
+                  : (valorBaseSugerido > 0 ? valorBaseSugerido : 0.0))
+              .toStringAsFixed(2),
     );
     final acrescimoController = TextEditingController(
       text: acrescimoInicial > 0 ? acrescimoInicial.toStringAsFixed(2) : '0,00',
@@ -25934,7 +27441,9 @@ class _DialogPagamentoPDVState extends State<_DialogPagamentoPDV> {
           // é o próprio número; em modo porcentagem é base * pct / 100.
           double acrescimoEmReais(double base) {
             final digitado =
-                double.tryParse(acrescimoController.text.replaceAll(',', '.')) ??
+                double.tryParse(
+                  acrescimoController.text.replaceAll(',', '.'),
+                ) ??
                 0.0;
             final bruto = acrescimoPorCento ? base * digitado / 100 : digitado;
             return bruto.clamp(0.0, double.infinity);
@@ -26759,7 +28268,9 @@ class _DialogPagamentoPDVState extends State<_DialogPagamentoPDV> {
                                       prefixText: acrescimoPorCento
                                           ? null
                                           : 'R\$ ',
-                                      suffixText: acrescimoPorCento ? '%' : null,
+                                      suffixText: acrescimoPorCento
+                                          ? '%'
+                                          : null,
                                       prefixStyle: const TextStyle(
                                         color: Colors.redAccent,
                                         fontSize: 16,
@@ -26768,7 +28279,9 @@ class _DialogPagamentoPDVState extends State<_DialogPagamentoPDV> {
                                         color: Colors.redAccent,
                                         fontSize: 16,
                                       ),
-                                      hintText: acrescimoPorCento ? '0' : '0,00',
+                                      hintText: acrescimoPorCento
+                                          ? '0'
+                                          : '0,00',
                                       hintStyle: const TextStyle(
                                         color: Colors.white30,
                                       ),
@@ -26805,7 +28318,8 @@ class _DialogPagamentoPDVState extends State<_DialogPagamentoPDV> {
                                 ),
                               ],
                             ),
-                            if (acrescimoPorCento && acrescimoFiado > 0.001) ...[
+                            if (acrescimoPorCento &&
+                                acrescimoFiado > 0.001) ...[
                               const SizedBox(height: 6),
                               Text(
                                 '${acrescimoController.text.replaceAll('.', ',')}% de ${_formatoMoeda.format(valorTotal)} = ${_formatoMoeda.format(acrescimoFiado)}',
@@ -29346,5 +30860,70 @@ class _DialogConferenciaItensState extends State<_DialogConferenciaItens> {
     if (delta < 0 && item.quantidade <= 1) return;
     widget.onAlterarQuantidade(index, delta);
     setState(() {});
+  }
+}
+
+/// Marca "êxodo systems" desenhada no PDV.
+///
+/// É estática de propósito: a tela do PDV fica aberta o dia inteiro na loja e
+/// um logo animado aqui só gastaria CPU. Em [apagada] ela vira a marca d'água
+/// grande do centro da área de produtos: sem fundo, só o "êxodo" laranja com
+/// um leve halo, atrás da lista (não atrapalha a leitura nem o toque).
+class _MarcaExodoCentro extends StatelessWidget {
+  final bool isDark;
+  final bool apagada;
+
+  const _MarcaExodoCentro({required this.isDark, this.apagada = false});
+
+  @override
+  Widget build(BuildContext context) {
+    const laranja = Color(0xFFFF9800);
+
+    // "êxodo" laranja com um halo curto: texto mais fechado e contrastado,
+    // sem cartão e sem fundo.
+    final marca = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          'êxodo',
+          style: TextStyle(
+            fontSize: apagada ? 78 : 66,
+            height: 1.0,
+            fontWeight: FontWeight.w900,
+            color: laranja,
+            letterSpacing: 2,
+            shadows: [Shadow(color: laranja.withOpacity(0.6), blurRadius: 26)],
+          ),
+        ),
+        const SizedBox(height: 8),
+        Padding(
+          // O letterSpacing deixa espaço extra à direita do texto; este
+          // padding devolve a assinatura ao centro.
+          padding: const EdgeInsets.only(left: 10),
+          child: Text(
+            's y s t e m s',
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w500,
+              color: isDark ? const Color(0xFFE6F2EF) : const Color(0xFF0B3B34),
+              letterSpacing: 10,
+            ),
+          ),
+        ),
+      ],
+    );
+
+    final conteudo = Padding(
+      padding: const EdgeInsets.all(16),
+      // Encolhe em vez de estourar em painel/tela estreita.
+      child: FittedBox(fit: BoxFit.scaleDown, child: marca),
+    );
+
+    // Marca d'água atrás dos produtos: menor, mas bem mais forte/opaca.
+    if (apagada) {
+      return IgnorePointer(child: Opacity(opacity: 0.55, child: conteudo));
+    }
+
+    return conteudo;
   }
 }

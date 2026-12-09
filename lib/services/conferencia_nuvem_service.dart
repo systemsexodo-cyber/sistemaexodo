@@ -648,6 +648,95 @@ class ConferenciaNuvemService {
   // Sincronização de diferenças
   // ───────────────────────────────────────────────────────────────────────────
 
+  /// Lista as tabelas BASE do schema public de uma conexão.
+  Future<List<String>> _listarTabelas(Connection conn) async {
+    final res = await conn.execute(
+      Sql.named(
+        "SELECT table_name FROM information_schema.tables "
+        "WHERE table_schema = 'public' AND table_type = 'BASE TABLE' "
+        "ORDER BY 1",
+      ),
+    );
+    return res.map((r) => r[0].toString()).toList();
+  }
+
+  /// Equaliza o SCHEMA (colunas) entre local e nuvem: adiciona, em cada lado,
+  /// as colunas que existem só do outro lado (ADD COLUMN IF NOT EXISTS).
+  /// Não remove colunas nem altera tipos. Retorna (sucesso, mensagem, qtd).
+  Future<(bool, String, int)> equalizarSchemas({
+    bool simular = false,
+    void Function(String)? onProgress,
+  }) async {
+    int total = 0;
+    final erros = <String>[];
+    try {
+      final connLocal = await _abrir(nuvem: false);
+      final connNuvem = await _abrir(nuvem: true);
+      try {
+        final tabelasLocal = await _listarTabelas(connLocal);
+        final tabelasNuvem = await _listarTabelas(connNuvem);
+        final comuns = tabelasLocal.toSet().intersection(tabelasNuvem.toSet());
+        for (final t in comuns) {
+          onProgress?.call('Equalizando $t...');
+          final estLocal = await _lerEstrutura(connLocal, t);
+          final estNuvem = await _lerEstrutura(connNuvem, t);
+          // colunas só na nuvem -> adicionar no local
+          for (final c in estNuvem.nomes.difference(estLocal.nomes)) {
+            final info = estNuvem.colunas.firstWhere((x) => x.nome == c);
+            final sql =
+                'ALTER TABLE ${_aspas(t)} ADD COLUMN IF NOT EXISTS ${_aspas(c)} ${info.tipo}';
+            if (simular) {
+              total++;
+              continue;
+            }
+            try {
+              await connLocal.execute(Sql.named(sql));
+              total++;
+            } catch (e) {
+              erros.add('$t.$c (local): ${_mensagemCurta(e)}');
+            }
+          }
+          // colunas só no local -> adicionar na nuvem
+          for (final c in estLocal.nomes.difference(estNuvem.nomes)) {
+            final info = estLocal.colunas.firstWhere((x) => x.nome == c);
+            final sql =
+                'ALTER TABLE ${_aspas(t)} ADD COLUMN IF NOT EXISTS ${_aspas(c)} ${info.tipo}';
+            if (simular) {
+              total++;
+              continue;
+            }
+            try {
+              await connNuvem.execute(Sql.named(sql));
+              total++;
+            } catch (e) {
+              erros.add('$t.$c (nuvem): ${_mensagemCurta(e)}');
+            }
+          }
+        }
+      } finally {
+        await _fechar(connLocal);
+        await _fechar(connNuvem);
+      }
+    } catch (e) {
+      return (false, 'Erro ao conectar nos bancos: $e', total);
+    }
+    if (erros.isNotEmpty) {
+      return (
+        false,
+        'Equalização concluída com ${erros.length} erro(s):\n'
+            '${erros.take(20).join('\n')}',
+        total,
+      );
+    }
+    return (
+      true,
+      simular
+          ? '$total coluna(s) SERIAM adicionada(s).'
+          : '$total coluna(s) adicionada(s).',
+      total,
+    );
+  }
+
   /// Sincroniza as diferenças encontradas na conferência.
   ///
   /// Para cada tabela/empresa onde há diferença:
@@ -1099,6 +1188,13 @@ class ConferenciaNuvemService {
     final novas = <Map<String, Object?>>[];
     for (final r in linhas) {
       final mapa = r.toColumnMap();
+      // Linha inválida: coluna NOT NULL sem default veio nula da origem —
+      // não dá para inserir no destino (violaria a constraint). Pula a linha
+      // em vez de abortar todo o lote (ex.: produto da nuvem sem `nome`).
+      final invalida = est.colunas.any(
+        (c) => c.obrigatoria && mapa[c.nome] == null,
+      );
+      if (invalida) continue;
       if (jaTem.add(_chaveDoMapa(mapa, chave))) novas.add(mapa);
     }
     if (novas.isEmpty) return _Copia(0, ignoradas, 0);

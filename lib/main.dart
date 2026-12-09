@@ -660,6 +660,8 @@ class AppRouter {
     'gerenciar-permissoes',
     'nfe',
     'portal-contador',
+    'ifood',
+    'integracoes',
   };
 
   static Map<String, dynamic> analisarUrl() {
@@ -1060,7 +1062,9 @@ class _LicencaGateState extends State<_LicencaGate> {
     }
     ResultadoLicencaInstalacao resultado;
     try {
-      resultado = await LicencaInstalacaoService.verificar();
+      // Perto do vencimento o app tenta renovar sozinho pela própria máquina
+      // (sem login); sem internet ou mensalidade pendente segue como está.
+      resultado = await LicencaInstalacaoService.renovarAutomatica();
     } catch (e) {
       debugPrint('>>> [LicencaGate] Falha ao verificar licença: $e');
       resultado = ResultadoLicencaInstalacao(

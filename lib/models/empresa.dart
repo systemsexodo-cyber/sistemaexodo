@@ -138,12 +138,50 @@ class Empresa {
   /// Número (com DDD) que recebe o resumo do dia pelo WhatsApp.
   ///
   /// Fica em `configuracoes['whatsapp_numero_resumo']` porque essa coluna JSONB
-  /// já sincroniza entre banco local e nuvem — não precisa de migração de schema.
-  /// É o ÚNICO destino aceito pelo resumo: sem ele, nada é enviado.
+  /// já sincroniza entre banco local e nuvem — não precisa de migração de schema.  /// É o ÚNICO destino aceito pelo resumo: sem ele, nada é enviado.
   String? get whatsappNumeroResumo {
     final raw = configuracoes?['whatsapp_numero_resumo'];
     final numero = raw?.toString().trim() ?? '';
     return numero.isEmpty ? null : numero;
+  }
+  /// Prazo padrão (em dias) da validade dos orçamentos.
+  /// `0` significa orçamento sem validade.
+  static const int orcamentoValidadeDiasPadrao = 30;
+
+  /// Prazo (em dias) da validade dos orçamentos configurado para a empresa.
+  ///
+  /// Fica em `configuracoes['orcamento_validade_dias']` porque essa coluna
+  /// JSONB já sincroniza entre banco local e nuvem — não precisa de migração.
+  int get orcamentoValidadeDias {
+    final raw = configuracoes?['orcamento_validade_dias'];
+    if (raw is int) return raw;
+    return int.tryParse(raw?.toString().trim() ?? '') ??
+        orcamentoValidadeDiasPadrao;
+  }
+
+  /// Texto padrão da observação que vai no rodapé do orçamento.
+  static const String orcamentoObservacaoPadrao =
+      'Este documento não substitui a nota fiscal e só se converte em venda '
+      'após a aprovação do cliente.';
+
+  /// Observação personalizada impressa no rodapé do orçamento.
+  ///
+  /// Fica em `configuracoes['orcamento_observacao']` (mesma coluna JSONB da
+  /// validade, já sincronizada com a nuvem). `null` = usa o texto padrão.
+  String? get orcamentoObservacao {
+    final raw = configuracoes?['orcamento_observacao'];
+    final texto = raw?.toString().trim() ?? '';
+    return texto.isEmpty ? null : texto;
+  }
+
+  /// Chave PIX da empresa (para receber pagamentos).
+  ///
+  /// Fica em `configuracoes['chave_pix']` porque essa coluna JSONB já
+  /// sincroniza entre banco local e nuvem — não precisa de migração de schema.
+  String? get chavePix {
+    final raw = configuracoes?['chave_pix'];
+    final chave = raw?.toString().trim() ?? '';
+    return chave.isEmpty ? null : chave;
   }
 
   /// Empresa matriz à qual esta empresa está vinculada como filial.

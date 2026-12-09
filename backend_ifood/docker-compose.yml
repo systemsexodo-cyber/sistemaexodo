@@ -1,0 +1,11 @@
+services:
+  ifood:
+    build: .
+    container_name: exodo-ifood
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8107:8107"
+    volumes:
+      - ./data:/app/data

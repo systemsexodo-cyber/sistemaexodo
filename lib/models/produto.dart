@@ -343,22 +343,27 @@ class Produto {
   /// cliente escolhe a quantidade em gramas/ml. Deriva da forma de venda:
   /// produtos cadastrados em kg/g/litro/ml são pesáveis.
   bool get vendaFracionada {
-    final u = unidadeVenda.trim().toLowerCase();
-    return u == 'kg' ||
-        u == 'g' ||
-        u == 'grama' ||
-        u == 'gramas' ||
-        u == 'l' ||
-        u == 'lt' ||
-        u == 'litro' ||
-        u == 'litros' ||
-        u == 'ml';
+    if (_ehMedidaGranel(unidadeVenda)) return true;
+    // Cadastros antigos/padrão gravam a medida em `unidade` (ex.: "KG") e
+    // deixam a forma de venda como "unidade" — o produto continua sendo
+    // vendido a granel e precisa aceitar peso.
+    return _ehMedidaGranel(unidade);
+  }
+
+  /// Unidade usada para pedir/exibir peso ou volume na venda fracionada.
+  String get unidadeMedidaVenda {
+    final porVenda = unidadeVenda.trim();
+    if (porVenda.isNotEmpty && porVenda.toLowerCase() != 'unidade') {
+      return porVenda;
+    }
+    final medida = unidade.trim();
+    return medida.isEmpty ? 'kg' : medida;
   }
 
   /// Base de peso (em gramas) a que o [preco] cadastrado se refere.
   /// Produto vendido por grama usa base 1 g; os demais usam 1 kg.
   int get pesoBaseGramas {
-    final u = unidadeVenda.trim().toLowerCase();
+    final u = unidadeMedidaVenda.trim().toLowerCase();
     if (u == 'g' || u == 'grama' || u == 'gramas') return 1;
     return 1000;
   }
@@ -1127,4 +1132,18 @@ class RegraQuantidade {
     quantidadeMinima: map['quantidadeMinima'] != null ? (map['quantidadeMinima'] as num).toDouble() : 0.0,
     preco: map['preco'] != null ? (map['preco'] as num).toDouble() : 0.0,
   );
+}
+
+/// Unidades em que o produto é vendido por peso/volume (venda fracionada).
+bool _ehMedidaGranel(String valor) {
+  final u = valor.trim().toLowerCase();
+  return u == 'kg' ||
+      u == 'g' ||
+      u == 'grama' ||
+      u == 'gramas' ||
+      u == 'l' ||
+      u == 'lt' ||
+      u == 'litro' ||
+      u == 'litros' ||
+      u == 'ml';
 }

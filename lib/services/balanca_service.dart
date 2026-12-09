@@ -60,6 +60,74 @@ class BalancaService {
     'validadeToledoDias': 0,
   };
 
+  /// Ajustes de linha serial + casas decimais recomendados por protocolo.
+  ///
+  /// Antes o app abria sempre em 8-N-1 com 3 casas e não havia onde mudar:
+  /// uma balança em 7 bits com paridade par (Toledo Protocolo A) ou em 2 stop
+  /// bits devolvia quadro ilegível e o operador não tinha como corrigir.
+  static const Map<String, Map<String, dynamic>> presetsSerie = {
+    'auto': {
+      'dataBits': 8,
+      'paridade': 'None',
+      'stopBits': 1,
+      'casasDecimais': 3,
+    },
+    'prt2': {
+      'dataBits': 8,
+      'paridade': 'None',
+      'stopBits': 1,
+      'casasDecimais': 3,
+    },
+    'prt3': {
+      'dataBits': 8,
+      'paridade': 'None',
+      'stopBits': 1,
+      'casasDecimais': 3,
+    },
+    'toledo_a': {
+      'dataBits': 7,
+      'paridade': 'Even',
+      'stopBits': 1,
+      'casasDecimais': 3,
+    },
+    'filizola': {
+      'dataBits': 8,
+      'paridade': 'None',
+      'stopBits': 1,
+      'casasDecimais': 3,
+    },
+    'generico': {
+      'dataBits': 8,
+      'paridade': 'None',
+      'stopBits': 1,
+      'casasDecimais': 3,
+    },
+  };
+
+  /// Preset de série do protocolo informado (nunca nulo).
+  static Map<String, dynamic> presetSerie(String protocolo) =>
+      presetsSerie[protocoloNormalizado(protocolo)] ?? presetsSerie['auto']!;
+
+  /// Nome canônico da paridade: None, Even, Odd, Mark ou Space.
+  static String paridadeNormalizada(String valor) {
+    switch (valor.trim().toLowerCase()) {
+      case 'even':
+      case 'par':
+      case 'paridade par':
+        return 'Even';
+      case 'odd':
+      case 'impar':
+      case 'ímpar':
+        return 'Odd';
+      case 'mark':
+        return 'Mark';
+      case 'space':
+        return 'Space';
+      default:
+        return 'None';
+    }
+  }
+
   /// Formata um peso lido da balança para exibição: sempre nas 3 casas
   /// decimais da balança (0,200 kg) e com vírgula decimal.
   ///
@@ -188,16 +256,27 @@ class BalancaService {
     int? baudRateOverride,
     String? protocoloOverride,
     int? casasDecimaisOverride,
+    int? dataBitsOverride,
+    String? paridadeOverride,
+    int? stopBitsOverride,
+    String? portaOverride,
+    bool? usarMockOverride,
+    double? pesoMockOverride,
   }) async {
     final config = await obterConfiguracao();
+    // Os overrides existem para o botão "Testar" usar o que está na TELA, e
+    // não a configuração gravada: antes, mudar a porta/velocidade e testar
+    // ainda lia a porta antiga e o operador achava que a balança não respondia.
     // Só simula com pedido explícito (true salvo). Qualquer outro valor cai
     // na leitura real da porta serial.
-    final bool usarMock = config['usarMock'] == true;
-    final double pesoMock = (config['pesoMock'] ?? 1.500).toDouble();
-    final String porta = (config['porta'] ?? 'COM1').toString();
+    final bool usarMock = usarMockOverride ?? (config['usarMock'] == true);
+    final double pesoMock =
+        pesoMockOverride ?? (config['pesoMock'] ?? 1.500).toDouble();
+    final String porta =
+        (portaOverride ?? config['porta'] ?? 'COM1').toString();
     final int baudRate =
         baudRateOverride ?? (config['baudRate'] as num?)?.toInt() ?? 9600;
-    final String protocolo = _protocoloNormalizado(
+    final String protocolo = protocoloNormalizado(
       protocoloOverride ?? (config['protocolo'] ?? 'auto').toString(),
     );
     final int casasDecimais =
@@ -206,9 +285,15 @@ class BalancaService {
         3;
     final int tempoLeituraMs =
         (config['tempoLeituraMs'] as num?)?.toInt() ?? 1200;
-    final String paridade = (config['paridade'] ?? 'None').toString();
-    final int dataBits = (config['dataBits'] as num?)?.toInt() ?? 8;
-    final int stopBitsQtde = (config['stopBits'] as num?)?.toInt() ?? 1;
+    // Os ajustes de série também aceitam override: sem isso o botão "Testar"
+    // testava a paridade/bits gravados e não a que estava na tela.
+    final String paridade = paridadeNormalizada(
+      (paridadeOverride ?? config['paridade'] ?? 'None').toString(),
+    );
+    final int dataBits =
+        dataBitsOverride ?? (config['dataBits'] as num?)?.toInt() ?? 8;
+    final int stopBitsQtde =
+        stopBitsOverride ?? (config['stopBits'] as num?)?.toInt() ?? 1;
     // Sem ENQ a balança não manda nada; no modo "genérico" (envio contínuo)
     // o pedido atrapalha.
     final bool enviarEnq =
@@ -416,9 +501,17 @@ try {
   /// estar em 9600 — com velocidades diferentes o quadro chega como lixo e o
   /// operador fica sem saber o que ajustar. Aqui o app testa as velocidades
   /// mais comuns e devolve a que respondeu, para ser gravada na configuração.
-  Future<Map<String, dynamic>> detectarVelocidade() async {
+  Future<Map<String, dynamic>> detectarVelocidade({
+    String? portaOverride,
+    String? protocoloOverride,
+    int? casasDecimaisOverride,
+    int? dataBitsOverride,
+    String? paridadeOverride,
+    int? stopBitsOverride,
+    bool? usarMockOverride,
+  }) async {
     final config = await obterConfiguracao();
-    if (config['usarMock'] == true) {
+    if (usarMockOverride ?? (config['usarMock'] == true)) {
       return {
         'baudRate': null,
         'erro': 'Desligue o "Modo simulado" para detectar a balança física.',
@@ -435,7 +528,16 @@ try {
     String? ultimoErro;
     for (final baud in tentativas) {
       if (!testadas.add(baud)) continue;
-      final res = await lerPeso(baudRateOverride: baud);
+      final res = await lerPeso(
+        baudRateOverride: baud,
+        portaOverride: portaOverride,
+        protocoloOverride: protocoloOverride,
+        casasDecimaisOverride: casasDecimaisOverride,
+        dataBitsOverride: dataBitsOverride,
+        paridadeOverride: paridadeOverride,
+        stopBitsOverride: stopBitsOverride,
+        usarMockOverride: false,
+      );
       final peso = (res['peso'] as num?)?.toDouble() ?? 0.0;
       if (res['erro'] == null && peso > 0) {
         return {
@@ -489,7 +591,7 @@ try {
   ///
   /// Aceita nomes antigos/variações ("toledo", "toledo_prt3"...) para uma
   /// configuração já gravada continuar valendo depois da atualização.
-  String _protocoloNormalizado(String valor) {
+  static String protocoloNormalizado(String valor) {
     switch (valor.trim().toLowerCase()) {
       case 'prt2':
       case 'toledo_prt2':

@@ -5,11 +5,15 @@
 -- só pode ser consumido pelo computador cujo ID foi informado na geração
 -- (tools/licencas/gerar_codigos_ativacao.js --maquina <64 hex>).
 --
---   - `machine_id` NULL  = código comum (emitido antes desta migração ou sem
---     `--maquina`): vale para qualquer computador, mas continua sendo de USO
---     ÚNICO (`usada_por`);
 --   - `machine_id` preenchido = só aquela máquina pode usá-lo; nas demais a
---     função responde 403 `codigo_outra_maquina`.
+--     função responde 403 `codigo_outra_maquina`;
+--   - `machine_id` NULL (código emitido antes desta regra, quando o portal
+--     gravava o ID só na observação) = recusado com 403 `codigo_sem_maquina`:
+--     um código sem dono ativaria qualquer computador.
+--
+-- Sem esta coluna a função não consegue conferir o vínculo e passa a falhar
+-- fechada (503 `migracao_pendente`) — por isso ela precisa entrar no ar antes
+-- de publicar a `licenca-instalacao`.
 --
 -- Acesso apenas pela edge function `licenca-instalacao` (service_role): RLS
 -- já ligado na migração 021, sem policy.
@@ -44,7 +48,7 @@ BEGIN
 
     EXECUTE $sql$
         COMMENT ON COLUMN public.licencas_ativacao.machine_id IS
-          'ID do computador para o qual o código foi emitido (64 hex). NULL = qualquer computador (uso único).'
+          'ID do computador para o qual o código foi emitido (64 hex). NULL = código antigo, recusado na ativação.'
     $sql$;
 
     EXECUTE $sql$

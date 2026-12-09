@@ -310,6 +310,7 @@ class Orcamento {
       servicos: servicos,
       pagamentos: const [],
       deliveryInfo: deliveryInfo,
+      validadeOrcamento: validadeOrcamento,
       createdAt: createdAt,
       updatedAt: updatedAt,
     );
